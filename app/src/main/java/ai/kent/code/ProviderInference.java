@@ -97,7 +97,6 @@ final class ProviderInference {
             if (cancelled.getAsBoolean()) throw new InterruptedException();
             try (OutputStream out = conn.getOutputStream()) { out.write(body); }
             int code = conn.getResponseCode();
-            String requestId = diagnosticId(conn, key);
             if (code != 200) {
                 JSONObject error = null;
                 try (InputStream err = conn.getErrorStream()) {
@@ -106,7 +105,7 @@ final class ProviderInference {
                         error = msg.optJSONObject("error");
                     }
                 } catch (org.json.JSONException | IOException ignored) { /* HTTP status remains authoritative. */ }
-                throw httpError(code,error,requestId,conn);
+                throw httpError(code,error,diagnosticId(conn,key),conn);
             }
             String type = conn.getContentType();
             String mime = type == null ? "" : type.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
@@ -121,7 +120,7 @@ final class ProviderInference {
                     if (!mime.isEmpty() && !mime.equals("application/json") && !mime.endsWith("+json"))
                         throw new IOException("Сервер вернул неподдерживаемый тип данных.");
                     response = ProviderJson.object(readAll(in));
-                    if (response.has("error")) throw httpError(200,response.optJSONObject("error"),requestId,conn);
+                    if (response.has("error")) throw httpError(200,response.optJSONObject("error"),diagnosticId(conn,key),conn);
                 }
             }
             if (cancelled.getAsBoolean()) throw new InterruptedException();
@@ -181,10 +180,19 @@ final class ProviderInference {
     }
 
     /** Correlation IDs of unknown shapes are represented by a digest, never an arbitrary header value. */
-    private static String diagnosticId(HttpURLConnection conn,String key) {
+    private String diagnosticId(HttpURLConnection conn,String key) {
         for (String name : new String[]{"x-request-id","request-id","x-goog-request-id","x-openai-request-id"}) {
-            String id = safeRequestId(conn.getHeaderField(name),key);
-            if (!id.isEmpty()) return id;
+            String raw = conn.getHeaderField(name);
+            String id = safeRequestId(raw,key);
+            if (id.isEmpty()) continue;
+            if (keys != null) {
+                try {
+                    for (String secret : keys.exportSecrets()) {
+                        if (secret != null && !secret.isEmpty() && raw.contains(secret)) return "";
+                    }
+                } catch (IllegalStateException unavailable) {return "";}
+            }
+            return id;
         }
         return "";
     }

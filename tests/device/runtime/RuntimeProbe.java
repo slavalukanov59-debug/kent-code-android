@@ -1,6 +1,7 @@
 package dev.kent.runtimeqa;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.Instrumentation;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -24,6 +25,7 @@ import java.net.Socket;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
@@ -31,6 +33,7 @@ import java.util.function.Predicate;
 public final class RuntimeProbe extends Instrumentation {
     private static final String PROFILE = "local_lifecycle_fixture";
     private static final String MODEL = "test-runtime-fixture";
+    private boolean notificationsDenied;
 
     private static void check(boolean ok, String detail) {
         if (!ok) throw new AssertionError(detail);
@@ -76,6 +79,7 @@ public final class RuntimeProbe extends Instrumentation {
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
+        notificationsDenied = "denied".equals(args.getString("notifications"));
         start();
     }
 
@@ -91,6 +95,19 @@ public final class RuntimeProbe extends Instrumentation {
         CountDownLatch release = new CountDownLatch(1);
         AtomicReference<Throwable> network = new AtomicReference<>();
 
+        AtomicBoolean visible = new AtomicBoolean();
+        AtomicReference<Activity> screen = new AtomicReference<>();
+        Application.ActivityLifecycleCallbacks observer = new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityStarted(Activity a) { visible.set(true); screen.set(a); }
+            @Override public void onActivityStopped(Activity a) { if (screen.get() == a) visible.set(false); }
+            @Override public void onActivityCreated(Activity a, Bundle state) {}
+            @Override public void onActivityResumed(Activity a) {}
+            @Override public void onActivityPaused(Activity a) {}
+            @Override public void onActivitySaveInstanceState(Activity a, Bundle out) {}
+            @Override public void onActivityDestroyed(Activity a) {}
+        };
+        Application app = (Application) context.getApplicationContext();
+        app.registerActivityLifecycleCallbacks(observer);
         try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
             JSONObject profile = new JSONObject().put("name", "Fixture lifecycle").put("kind", "lmstudio")
                     .put("dialect", "chat").put("baseUrl", "http://127.0.0.1:" + server.getLocalPort() + "/v1")
@@ -126,40 +143,44 @@ public final class RuntimeProbe extends Instrumentation {
             check(active != null && MissionStore.RUNNING.equals(active.status), "run active");
             String id = active.id;
             NotificationManager notices = context.getSystemService(NotificationManager.class);
-            until(() -> pauseAction(notices) != null, "foreground notification");
+            if (notificationsDenied) check(!notices.areNotificationsEnabled(), "notifications denied");
+            else until(() -> pauseAction(notices) != null, "foreground notification");
 
             send(activity, "Уточнение до следующего шага");
             runOnMainSync(activity::recreate);
             waitForIdleSync();
             check(new MissionStore(context).find(id).instructions.contains("Уточнение"), "clarification survived recreate");
             getUiAutomation().executeShellCommand("input keyevent KEYCODE_HOME").close();
-            until(() -> {
-                try (android.os.ParcelFileDescriptor state = getUiAutomation().executeShellCommand("dumpsys activity activities");
-                     java.util.Scanner lines = new java.util.Scanner(new android.os.ParcelFileDescriptor.AutoCloseInputStream(state))) {
-                    while (lines.hasNextLine()) {
-                        String line = lines.nextLine();
-                        if (line.contains("mResumedActivity:") || line.contains("topResumedActivity="))
-                            return !line.contains(context.getPackageName()) && line.contains("ActivityRecord");
-                    }
-                    return false;
-                } catch (java.io.IOException error) { throw new IllegalStateException(error); }
-            }, "Home is foreground");
+            until(() -> !visible.get(), "task screen stopped in background");
 
             MissionStore.Mission hidden = new MissionStore(context).find(id);
             check(MissionStore.RUNNING.equals(hidden.status) && hidden.attempts == 1, "same background run");
-            PendingIntent pause = pauseAction(notices);
-            check(pause != null, "notification action");
-            pause.send();
+            if (notificationsDenied) {
+                open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                context.startActivity(open);
+                until(visible::get, "user returned to KENT");
+                runOnMainSync(() -> {
+                    View pause = find(screen.get().getWindow().getDecorView(), v -> v instanceof android.widget.Button
+                            && "Пауза".contentEquals(((android.widget.Button) v).getText()) && v.isEnabled());
+                    check(pause != null && pause.performClick(), "pause from task screen");
+                });
+            } else {
+                PendingIntent pause = pauseAction(notices);
+                check(pause != null, "notification action");
+                pause.send();
+            }
             release.countDown();
             until(() -> MissionStore.PAUSED.equals(new MissionStore(context).find(id).status), "persisted pause");
             until(() -> pauseAction(notices) == null, "notification removed");
             MissionStore.Mission saved = new MissionStore(context).find(id);
             check(saved.attempts == 1 && saved.tools == 0, "no duplicate worker or tool side effect");
-            result.putString("result", "PASS Android UI submit, fixture HTTP, recreation, clarification, Home, generation, notification pause, cleanup");
+            result.putString("result", "PASS Android UI submit, fixture HTTP, recreation, clarification, Home, generation, "
+                    + (notificationsDenied ? "notifications denied, UI pause" : "notification pause") + ", cleanup");
             resultCode = -1;
         } catch (Throwable failure) {
             result.putString("result", "FAIL " + android.util.Log.getStackTraceString(failure));
         } finally {
+            app.unregisterActivityLifecycleCallbacks(observer);
             release.countDown();
             prefs.edit().putString("ai_provider", previous).putBoolean("developer_mode", developer)
                     .putString("developer_project", project).remove("connection." + PROFILE).remove("model." + PROFILE).commit();
