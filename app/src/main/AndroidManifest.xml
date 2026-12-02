@@ -2,17 +2,24 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <queries><package android:name="com.termux" /></queries>
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/kent_data_extraction_rules"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/kent_network_security"
         android:label="KENT CODE RED"
         android:icon="@drawable/ic_kent"
         android:theme="@style/KentTheme"
         android:supportsRtl="true">
+        <service android:name=".AgentService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <receiver android:name=".TermuxResultReceiver" android:exported="false" />
+        <activity android:name=".TerminalOutputActivity" android:exported="false" />
         <activity
             android:name=".ProjectsActivity"
             android:exported="false"

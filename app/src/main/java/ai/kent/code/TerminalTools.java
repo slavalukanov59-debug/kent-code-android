@@ -58,6 +58,7 @@ final class TerminalTools {
             case "terminal_get_output":
             case "terminal_get_exit_code":
             case "terminal_cancel":
+            case "terminal_outputs":
                 return true;
             default:
                 return false;
@@ -76,28 +77,38 @@ final class TerminalTools {
                 "source=project copies the currently opened project to a temporary directory with the local Termux bridge. " +
                 "source=termux uses an existing directory under Termux HOME. work_dir is a relative path, inputs are relative to it. " +
                 "snapshot_path optionally selects a subdirectory to copy. By default waits and reports the actual result. " +
-                "With background=true use terminal_get_output until finished. Tool execution and output are factual.",
+                "outputs optionally names up to four text, APK or JAR files in the snapshot to collect after the check. With background=true use terminal_get_output until finished. Tool execution and output are factual.",
                 new JSONObject().put("program", property("string")).put("check", property("string"))
                         .put("inputs", property("array").put("items", property("string"))).put("source", property("string"))
+                        .put("outputs", property("array").put("items", property("string")))
                         .put("work_dir", property("string")).put("snapshot_path", property("string"))
                         .put("timeout_seconds", property("integer")).put("background", property("boolean")),
                 "program", "check");
+        add(tools, "terminal_outputs", "List files explicitly collected from a snapshot check. With path and offset, read a page of a text diff. Use its expected_sha256 when proposing a project edit.",
+                new JSONObject().put("job_id", property("string")).put("path", property("string"))
+                        .put("offset", property("integer")), "job_id");
         for (String name : new String[]{"terminal_get_output", "terminal_get_exit_code", "terminal_cancel"}) {
             String use = name.equals("terminal_cancel") ? "Request cancellation of an active job in this mission."
                     : name.equals("terminal_get_output") ? "Read actual status, stdout and stderr of a terminal job in this mission."
                     : "Read the actual exit code and status of a terminal job in this mission. Null means unobserved.";
-            add(tools, name, use, new JSONObject().put("job_id", property("string")), "job_id");
+            JSONObject fields = new JSONObject().put("job_id", property("string"));
+            if ("terminal_get_output".equals(name)) {
+                fields.put("offset", property("integer")).put("limit", property("integer"));
+                use += " offset/limit select a page in each stream, measured in UTF-16 code units.";
+            }
+            add(tools, name, use, fields, "job_id");
         }
     }
 
     JSONObject execute(String name, JSONObject arguments, SafeWorkspace workspace, KentAgent.Events events,
-                       String missionId) throws Exception {
+                       String missionId, String projectId) throws Exception {
         switch (name) {
             case "terminal_check": return check(arguments.optBoolean("probe", false), events, missionId);
-            case "terminal_run": return run(arguments, workspace, events, missionId);
+            case "terminal_run": return run(arguments, workspace, events, missionId, projectId);
+            case "terminal_outputs": return outputs(arguments, events, missionId);
             case "terminal_get_output":
             case "terminal_get_exit_code":
-            case "terminal_cancel": return job(name, arguments.getString("job_id"), missionId);
+            case "terminal_cancel": return job(name, arguments, missionId, events);
             default: throw new IllegalArgumentException("Неизвестный инструмент Termux");
         }
     }
@@ -112,6 +123,11 @@ final class TerminalTools {
                 .put("local_status", connection.localStatus.name()).put("local_ready", local)
                 .put("transport_configured", connection.enabled && (connection.tokenConfigured || connection.officialAvailable()))
                 .put("local_transport_verified", local).put("official_transport_eligible", connection.officialAvailable());
+        if (local && !events.cancelled()) {
+            JSONObject backend = loopback.inspect(new JSONObject().put("mode", "capabilities"), events::cancelled);
+            if ("capabilities".equals(backend.optString("status"))) availability.put("backend", backend);
+            else availability.put("helper_update", "Для проверок проекта обновите tools/kent_bridge_server.py до 0.10.");
+        }
         if (!probe || !ready || events.cancelled()) {
             return availability.put("ok", true).put("status", "CONFIGURATION").put("versions_checked", false)
                     .put("detail", connection.detail + (ready ? " Проверка версий требует подтверждения." : ""));
@@ -135,7 +151,7 @@ final class TerminalTools {
             boolean observed = false;
             for (TerminalCommand command : versions) {
                 if (current.cancelled.get()) return stopped();
-                CommandResult result = local ? loopback.runAllowed(command, ".", 5, null, current.cancelled::get)
+                CommandResult result = local ? loopback.runAllowed(command, ".", 5, null, java.util.UUID.randomUUID().toString(), new JSONArray(), current.cancelled::get)
                         : official.runAllowed(command, ".", 5, current.cancelled::get);
                 if (result.status == CommandResult.Status.CANCELLED
                         || result.status == CommandResult.Status.TIMED_OUT && result.mayStillBeRunning()
@@ -158,15 +174,18 @@ final class TerminalTools {
     }
 
     private JSONObject run(JSONObject args, SafeWorkspace workspace, KentAgent.Events events,
-                           String missionId) throws Exception {
+                           String missionId, String projectId) throws Exception {
         if (!secrets.bridgeEnabled()) return rejected("Включите мост Termux в настройках.");
         List<String> inputs = new ArrayList<>();
         JSONArray files = args.optJSONArray("inputs");
         if (files != null) for (int i = 0; i < files.length(); i++) inputs.add(files.getString(i));
+        JSONArray outputs = args.has("outputs") ? args.getJSONArray("outputs") : new JSONArray();
+        TerminalOutputs.validateSelection(outputs);
         TerminalCommand command = new TerminalCommand(args.getString("program"), args.getString("check"), inputs);
         String source = args.optString("source", workspace != null && !command.check.equals("version") ? "project" : "termux");
         if (!source.equals("project") && !source.equals("termux")) return rejected("Укажите рабочую папку проекта или Termux.");
         boolean project = source.equals("project");
+        if (!project && outputs.length() > 0) return rejected("Для получения файлов нужен снимок проекта.");
         if (project && workspace == null) return rejected("Откройте проект для проверки его файлов.");
         if (!project && command.needsSnapshot) return rejected("Этой проверке нужна временная копия открытого проекта.");
         String directory = checkedDirectory(args.optString("work_dir", "."));
@@ -197,14 +216,17 @@ final class TerminalTools {
         if (!local && !connection.officialAvailable()) return rejected(connection.detail);
         String preview = "Рабочий каталог: " + folder + "\nТаймаут: " + timeout + " с\n\n" + display;
         preview = (local ? "Локальный мост\n" : "Служба Termux RUN_COMMAND\n") + preview;
-        if (command.runsProjectCode) preview += "\n\nКоманда выполняет код проекта с правами Termux.";
+        if (project) preview += "\n\nПроверяйте доверенный проект. Процесс работает под UID Termux с доступом "
+                + "к его файлам, токену моста и доступной сети. Рабочая копия временная.";
         if (!local) preview += "\n\nОтмена официального моста прекращает ожидание результата. Команду ограничивает таймаут Termux.";
-        if (!events.approve("Выполнить проверку в Termux?", preview))
+        if (outputs.length() > 0) preview += "\nФайлы для возврата: " + outputs;
+        final String approval = preview;
+        if (!project && !events.approve("Выполнить проверку в Termux?", approval))
             return new JSONObject().put("ok", false).put("status", "DENIED").put("detail", "Запуск не подтверждён.");
         Job job = start(missionId, display, folder, privateValues, events, current -> {
             if (!project) {
                 current.running("");
-                return local ? loopback.runAllowed(command, directory, timeout, null, current.cancelled::get)
+                return local ? loopback.runAllowed(command, directory, timeout, null, current.record.id, new JSONArray(), current.cancelled::get)
                         : official.runAllowed(command, directory, timeout, current.cancelled::get);
             }
             WorkspaceZipExporter exporter = new WorkspaceZipExporter(workspace);
@@ -221,8 +243,13 @@ final class TerminalTools {
                     return CommandResult.rejected("Та же проверка завершилась ошибкой на этом снимке. "
                             + "Исправьте исходные файлы или измените способ проверки.");
                 }
-                current.running(fingerprint);
-                return loopback.runAllowed(command, directory, timeout, snapshot, current.cancelled::get);
+                String permission = DiagnosticsStore.hash(approval + "\0" + snapshot.sha256 + "\0" + projectId);
+                if (!events.approveProjectCheck(projectId, permission, "Выполнить проверку снимка в Termux?",
+                        approval + "\nSHA-256: " + snapshot.sha256))
+                    return CommandResult.rejected("Запуск снимка отклонён пользователем.");
+                if (events.cancelled() || current.cancelled.get()) return stopped();
+                current.running(fingerprint, snapshot.sha256);
+                return loopback.runAllowed(command, directory, timeout, snapshot, current.record.id, outputs, current.cancelled::get);
             } catch (IOException failed) {
                 if (current.cancelled.get()) return stopped();
                 throw failed;
@@ -232,18 +259,60 @@ final class TerminalTools {
         return result(job.record).put("repeated_failure", job.repeated);
     }
 
-    private JSONObject job(String name, String id, String missionId) throws JSONException {
+    private JSONObject outputs(JSONObject args, KentAgent.Events events, String missionId) throws Exception {
+        DiagnosticsStore.Record record = diagnostics.get(args.getString("job_id"));
+        if (record == null || !record.missionId.equals(missionId) || record.snapshotSha.isEmpty())
+            return rejected("В этой задаче нет подходящего снимка.");
+        if (!secrets.bridgeEnabled()) return rejected("Мост Termux отключён.");
+        JSONObject request = new JSONObject();
+        if (args.has("path")) request.put("path", args.getString("path"))
+                .put("view", "diff").put("offset", args.optInt("offset"));
+        JSONObject response = TerminalOutputs.read(loopback, record, request, events::cancelled);
+        return new JSONObject(redact(response.toString(), secrets.exportSecrets())).put("ok", true);
+    }
+
+    private JSONObject job(String name, JSONObject args, String missionId, KentAgent.Events events) throws Exception {
+        String id = args.getString("job_id");
         DiagnosticsStore.Record record;
         synchronized (this) {
             record = active != null && active.record.id.equals(id) ? active.record : diagnostics.get(id);
         }
         if (record == null || !record.missionId.equals(missionId)) return rejected("Проверка в этой задаче не найдена.");
+        boolean remoteCancel = name.equals("terminal_cancel") && cancel(id);
+        if (record.mayStillBeRunning && !record.snapshotSha.isEmpty() && secrets.bridgeEnabled() && loopback.configured()) {
+            JSONObject receipt = loopback.inspect(new JSONObject().put("mode", "job").put("executionId", id)
+                    .put("action", name.equals("terminal_cancel") ? "cancel" : "status"), events::cancelled);
+            if (id.equals(receipt.optString("executionId")) && record.snapshotSha.equals(receipt.optString("archiveSha256"))) {
+                CommandResult observed = LocalTermuxBridge.developerResult(receipt.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (!observed.mayStillBeRunning()) {
+                    String[] keys = secrets.exportSecrets();
+                    CommandResult safe = CommandResult.observed(observed.status, observed.exitCode,
+                            redact(observed.stdout, keys), redact(observed.stderr, keys), redact(observed.detail, keys), false);
+                    record = record.observed(safe, record.fingerprint);
+                    diagnostics.save(record);
+                }
+            } else if (name.equals("terminal_cancel") && id.equals(receipt.optString("executionId"))
+                    && "running".equals(receipt.optString("status"))) remoteCancel = true;
+        }
         JSONObject result = withFailureKey(record, record.json().put("ok", true));
         if (name.equals("terminal_cancel")) {
-            result.put("cancellation_requested", cancel(id));
+            result.put("cancellation_requested", remoteCancel);
         } else if (name.equals("terminal_get_exit_code")) {
             result.remove("stdout");
             result.remove("stderr");
+        } else if (args.has("offset") || args.has("limit")) {
+            int offset = args.optInt("offset", 0);
+            int limit = args.optInt("limit", 2000);
+            if (offset < 0 || limit < 1 || limit > 8000) return rejected("Недопустимый диапазон вывода.");
+            for (String stream : new String[]{"stdout", "stderr"}) {
+                String full = result.getString(stream);
+                int start = Math.min(offset, full.length());
+                if (start > 0 && start < full.length() && Character.isLowSurrogate(full.charAt(start))) start--;
+                int end = Math.min(full.length(), start + limit);
+                if (end < full.length() && Character.isLowSurrogate(full.charAt(end))) end++;
+                result.put(stream, full.substring(start, end)).put(stream + "_length", full.length())
+                        .put(stream + "_next_offset", end < full.length() ? end : JSONObject.NULL);
+            }
         }
         return result;
     }
@@ -301,7 +370,7 @@ final class TerminalTools {
 
     private static String redact(String text, String[] values) {
         for (String secret : values) text = SensitiveData.redact(text, secret);
-        return text;
+        return SensitiveData.redact(text);
     }
 
     private static String checkedDirectory(String path) throws IOException {
@@ -390,7 +459,11 @@ final class TerminalTools {
         }
 
         void running(String fingerprint) throws IOException {
-            save(record.running(fingerprint));
+            running(fingerprint, "");
+        }
+
+        void running(String fingerprint, String snapshotSha) throws IOException {
+            save(record.running(fingerprint, snapshotSha));
             updateUi();
         }
 

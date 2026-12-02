@@ -30,10 +30,16 @@ public final class MissionStore {
     public static final String WAITING = "ОЖИДАЕТ";
     public static final String RUNNING = "В РАБОТЕ";
     public static final String DONE = "ГОТОВО";
+    public static final String ANSWERED = "ПОЛУЧЕН ОТВЕТ";
     public static final String REVIEW = "НУЖНА ПРОВЕРКА";
     public static final String ERROR = "ОШИБКА";
     public static final String PAUSED = "ПРИОСТАНОВЛЕНА";
     public static final String CANCELLED = "ОТМЕНЕНА";
+
+    public static final String NETWORK = "ОЖИДАЕТ СЕТИ";
+    public static final String BUDGET = "ОЖИДАЕТ БЮДЖЕТА";
+    static final String PREPARING = "Подготовка запроса";
+    static final String APPROVAL = "Ожидает подтверждения";
 
     public static final String STARTED = "начато";
     public static final String SUCCEEDED = "выполнено";
@@ -59,6 +65,11 @@ public final class MissionStore {
     private String selectedId = "";
     private String activeId = "";
     private boolean loadFailed;
+    private Thread owner;
+    private final ThreadLocal<String> callerRun = new ThreadLocal<>();
+    private String currentCall = "";
+    private String callDigest = "";
+    private String expectedVersion = "";
 
     interface Persistence {
         byte[] read() throws IOException;
@@ -119,11 +130,20 @@ public final class MissionStore {
         public String id, goal, provider, model, status, stage, summary, next, lastTool;
         public String error = "", result = "", structure = "", decisions = "", workspaceId = "", reportedModel = "";
         public boolean developerMode;
+        public String runId = "", runtimeState = "", approvalDetail = "", instructions = "", workMode = "";
+        private String protocol = "[]";
+        private final Map<String, String> intents = new LinkedHashMap<>();
+        int step;
+        String fileAction = "", fileProject = "", filePath = "", fileBefore = "", fileAfter = "";
+        public String routeBinding = "", fallbackModel = "";
+        public boolean autoRouted;
         public String projectId = "", phase = "", plan = "", analysis = "", deliverable = "analysis";
         public final Map<String, String> phaseStatus = new LinkedHashMap<>();
-        public int completedActions, failedActions, deniedActions;
+        public int completedActions, failedActions, deniedActions, correctedWriteFailures;
+        private final Map<String, String> unconfirmedWrites = new LinkedHashMap<>();
+        private final Map<String, Integer> writeFailuresThisAttempt = new LinkedHashMap<>();
         public boolean projectCreated, projectFilesChanged, githubCommitPublished, diagnosticCompleted;
-        public String pendingDiagnosticId = "";
+        public String pendingDiagnosticId = "", reconcileJob = "";
         private long lastProjectChange;
         public int completed, total, calls, tools, attempts, lastSessionCalls;
         public int tokenCalls, inputCalls, outputCalls, costedCalls;
@@ -178,11 +198,38 @@ public final class MissionStore {
             decisions = data.optString("decisions");
             workspaceId = data.optString("workspaceId");
             developerMode = data.optBoolean("developerMode");
+            workMode = data.optString("workMode");
+            runId = data.optString("runId");
+            runtimeState = data.optString("runtimeState");
+            approvalDetail = data.optString("approvalDetail");
+            instructions = data.optString("instructions");
+            protocol = data.optString("protocol", "[]");
+            JSONObject ledger = data.optJSONObject("mutationCalls");
+            if (ledger != null) {
+                java.util.Iterator<String> ids = ledger.keys();
+                while (ids.hasNext()) { String call = ids.next(); intents.put(call, ledger.optString(call)); }
+            }
+            step = data.optInt("step");
+            fileAction = data.optString("fileAction");
+            fileProject = data.optString("fileProject");
+            filePath = data.optString("filePath");
+            fileBefore = data.optString("fileBefore");
+            fileAfter = data.optString("fileAfter");
             projectId = data.optString("projectId");
+            autoRouted = data.optBoolean("autoRouted");
+            routeBinding = data.optString("routeBinding");
+            fallbackModel = data.optString("fallbackModel");
             phase = data.optString("phase");
             plan = data.optString("plan");
             analysis = data.optString("analysis");
             deliverable = data.optString("deliverable", "analysis");
+            correctedWriteFailures = data.optInt("correctedWriteFailures");
+            loadCounts(data.optJSONObject("writeFailuresThisAttempt"), writeFailuresThisAttempt);
+            JSONObject unresolved = data.optJSONObject("unconfirmedWrites");
+            if (unresolved != null) {
+                java.util.Iterator<String> paths = unresolved.keys();
+                while (paths.hasNext()) { String path = paths.next(); unconfirmedWrites.put(path, unresolved.optString(path)); }
+            }
             completedActions = data.optInt("completedActions");
             failedActions = data.optInt("failedActions");
             deniedActions = data.optInt("deniedActions");
@@ -191,6 +238,7 @@ public final class MissionStore {
             githubCommitPublished = data.optBoolean("githubCommitPublished");
             diagnosticCompleted = data.optBoolean("diagnosticCompleted");
             pendingDiagnosticId = data.optString("pendingDiagnosticId");
+            reconcileJob = data.optString("reconcileJob");
             lastProjectChange = data.optLong("lastProjectChange");
             JSONObject phases = data.optJSONObject("phaseStatus");
             if (developerMode) for (String name : PHASES) {
@@ -239,22 +287,31 @@ public final class MissionStore {
             }
         }
 
-        private JSONObject toJson() throws JSONException {
+        private JSONObject toJson() throws JSONException { return toJson(true); }
+
+        private JSONObject toJson(boolean includeExecutionContext) throws JSONException {
             JSONArray rows = new JSONArray();
             for (Event event : events) rows.put(event.toJson());
             return new JSONObject().put("id", id).put("goal", goal).put("provider", provider)
+                    .put("autoRouted", autoRouted).put("routeBinding", routeBinding).put("fallbackModel", fallbackModel)
                     .put("model", model).put("reportedModel", reportedModel).put("status", status).put("stage", stage)
                     .put("summary", summary).put("next", next).put("lastTool", lastTool)
                     .put("error", error).put("result", result).put("structure", structure)
                     .put("decisions", decisions).put("workspaceId", workspaceId)
+                    .put("mutationCalls", includeExecutionContext ? new JSONObject(intents) : null).put("workMode", workMode).put("runId", runId).put("runtimeState", runtimeState).put("approvalDetail", approvalDetail)
+                    .put("fileAction", fileAction).put("fileProject", fileProject).put("filePath", filePath)
+                    .put("fileBefore", fileBefore).put("fileAfter", fileAfter)
+                    .put("instructions", instructions).put("protocol", includeExecutionContext ? protocol : null).put("step", step)
                     .put("developerMode", developerMode).put("projectId", projectId)
                     .put("phase", phase).put("phaseStatus", new JSONObject(phaseStatus))
                     .put("plan", plan).put("analysis", analysis).put("deliverable", deliverable)
-                    .put("completedActions", completedActions)
+                    .put("unconfirmedWrites", new JSONObject(unconfirmedWrites))
+                    .put("writeFailuresThisAttempt", new JSONObject(writeFailuresThisAttempt))
+                    .put("correctedWriteFailures", correctedWriteFailures).put("completedActions", completedActions)
                     .put("failedActions", failedActions).put("deniedActions", deniedActions)
                     .put("projectCreated", projectCreated).put("projectFilesChanged", projectFilesChanged)
                     .put("githubCommitPublished", githubCommitPublished).put("diagnosticCompleted", diagnosticCompleted)
-                    .put("pendingDiagnosticId", pendingDiagnosticId).put("lastProjectChange", lastProjectChange)
+                    .put("reconcileJob", reconcileJob).put("pendingDiagnosticId", pendingDiagnosticId).put("lastProjectChange", lastProjectChange)
                     .put("completed", completed).put("total", total)
                     .put("calls", calls).put("tools", tools).put("attempts", attempts).put("resultAttempt", resultAttempt)
                     .put("tokenCalls", tokenCalls).put("inputCalls", inputCalls).put("outputCalls", outputCalls)
@@ -283,14 +340,17 @@ public final class MissionStore {
         }
 
         private Mission displayCopy() {
-            Mission copy = copy();
+            Mission copy;
+            try { copy = new Mission(toJson(false)); }
+            catch (JSONException invalid) { throw new IllegalStateException("Не удалось прочитать состояние задачи", invalid); }
             if (startedAt > 0) copy.elapsedMillis += Math.max(0, System.currentTimeMillis() - startedAt);
             return copy;
         }
 
         public String shortId() { return id.length() >= 8 ? id.substring(0, 8) : id; }
         public boolean canResume() {
-            return WAITING.equals(status) || PAUSED.equals(status) || REVIEW.equals(status) || ERROR.equals(status);
+            return WAITING.equals(status) || PAUSED.equals(status) || REVIEW.equals(status) || ERROR.equals(status)
+                    || NETWORK.equals(status) || BUDGET.equals(status);
         }
         public boolean needsReview() { return reviewRequired; }
 
@@ -321,6 +381,8 @@ public final class MissionStore {
                     uncertain++;
                 }
             }
+            section(prompt, "Уточнения пользователя", instructions, 12_000);
+            section(prompt, "Ожидалось решение", approvalDetail, 1_200);
             section(prompt, "Этап", stage, 160);
             section(prompt, "Открытый проект", projectId, 500);
             section(prompt, "Проверка без подтверждённого завершения", pendingDiagnosticId, 100);
@@ -472,7 +534,7 @@ public final class MissionStore {
 
     private static String normalizeStatus(String value) {
         switch (value) {
-            case WAITING: case RUNNING: case DONE: case REVIEW: case ERROR: case PAUSED: case CANCELLED:
+            case WAITING: case RUNNING: case DONE: case ANSWERED: case REVIEW: case ERROR: case PAUSED: case CANCELLED: case NETWORK: case BUDGET:
                 return value;
             case "выполняется": return RUNNING;
             case "ответ получен": case "завершена": return REVIEW;
@@ -518,9 +580,12 @@ public final class MissionStore {
         }
     }
 
-    private byte[] encode() throws JSONException {
+    private byte[] encode(boolean includeProtocol) throws JSONException {
         JSONArray data = new JSONArray();
-        for (Mission mission : missions) data.put(mission.toJson());
+        for (Mission mission : missions) {
+            JSONObject row = mission.toJson(includeProtocol);
+            data.put(row);
+        }
         return new JSONObject().put("schema", SCHEMA).put("selected", selectedId)
                 .put("missions", data).toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -528,7 +593,7 @@ public final class MissionStore {
     private void persist() {
         if (loadFailed) throw new IllegalStateException("Файл задач недоступен. Экспортируйте его для восстановления.");
         try {
-            byte[] bytes = encode();
+            byte[] bytes = encode(true);
             if (bytes.length > MAX_FILE_BYTES) {
                 throw new IOException("Достигнут предел локального хранилища. Экспортируйте и очистите память задач.");
             }
@@ -586,9 +651,19 @@ public final class MissionStore {
 
     private Mission add(String goal, String provider, String model, String workspaceId,
                         boolean developerMode, String projectId, boolean start) {
+        return addRouted(goal, provider, new ModelRouting.Choice(model, "", "", ""), workspaceId, developerMode, projectId, start);
+    }
+
+    synchronized Mission addRouted(String goal, String provider, ModelRouting.Choice route, String workspaceId,
+                                   boolean developerMode, String projectId, boolean start) {
+        String model = route.model;
         if (goal == null || goal.trim().isEmpty()) throw new IllegalArgumentException("Введите задачу");
         if (start && !activeId.isEmpty()) throw new IllegalStateException("Уже выполняется другая задача");
         Mission mission = new Mission(goal, provider, model, workspaceId, developerMode, projectId);
+        mission.autoRouted = route.automatic;
+        mission.routeBinding = route.binding;
+        mission.fallbackModel = route.fallback;
+        if (!route.reason.isEmpty()) addEvent(mission, event("route", "Выбор модели", "", route.reason, "", false));
         if (start) start(mission, provider, model, false);
         else addEvent(mission, event("state", WAITING, "", "", "", false));
         missions.add(0, mission);
@@ -628,6 +703,10 @@ public final class MissionStore {
     }
 
     private static void start(Mission mission, String provider, String model, boolean acknowledged) {
+        if (!provider.equals(mission.provider) || !model.equals(mission.model)) mission.protocol = "[]";
+        mission.runId = UUID.randomUUID().toString();
+        mission.runtimeState = PREPARING;
+        mission.approvalDetail = "";
         mission.provider = provider;
         mission.model = model;
         mission.reportedModel = "";
@@ -645,6 +724,8 @@ public final class MissionStore {
         mission.lastRead = "";
         mission.completedActions = 0;
         mission.failedActions = 0;
+        mission.correctedWriteFailures = 0;
+        mission.writeFailuresThisAttempt.clear();
         mission.deniedActions = 0;
         if (mission.developerMode) recordPhase(mission, ANALYSIS, STARTED);
         mission.status = RUNNING;
@@ -659,6 +740,7 @@ public final class MissionStore {
             }
             addEvent(mission, event("review", "Пользователь разрешил продолжение после проверки", "", "", "", false));
             mission.reviewRequired = false;
+            if (!mission.pendingDiagnosticId.isEmpty()) mission.reconcileJob = mission.pendingDiagnosticId;
             mission.pendingDiagnosticId = "";
         }
         addEvent(mission, event("state", RUNNING, "", model, "", false));
@@ -711,9 +793,10 @@ public final class MissionStore {
         for (int i = 0; i < mission.events.size(); i++) {
             Event event = mission.events.get(i);
             if (!STARTED.equals(event.outcome)) continue;
-            mission.events.set(i, event.completed(event.requiresReview ? UNKNOWN : INTERRUPTED,
+            boolean uncertain = event.requiresReview && !APPROVAL.equals(mission.runtimeState);
+            mission.events.set(i, event.completed(uncertain ? UNKNOWN : INTERRUPTED,
                     "Завершение операции не зафиксировано", "", false));
-            if (event.requiresReview) mission.reviewRequired = true;
+            if (uncertain) mission.reviewRequired = true;
         }
     }
 
@@ -754,12 +837,176 @@ public final class MissionStore {
     private interface Update { void apply(Mission mission); }
 
     private void updateActive(Update update) {
+        checkCaller();
         int index = indexOf(activeId);
         if (index < 0) return;
         Mission mission = missions.get(index).copy();
         update.apply(mission);
         mission.updated = System.currentTimeMillis();
         replace(index, mission);
+    }
+
+    /** All mission workers run in the default Android process. A generation changes on every resume. */
+    synchronized boolean claim(Mission snapshot) {
+        int index = indexOf(activeId);
+        if (owner != null || index < 0 || !missions.get(index).runId.equals(snapshot.runId)
+                || !activeId.equals(snapshot.id)) return false;
+        owner = Thread.currentThread();
+        callerRun.set(snapshot.runId);
+        return true;
+    }
+
+    synchronized void release() {
+        if (Thread.currentThread() == owner) {
+            owner = null;
+            currentCall = callDigest = expectedVersion = "";
+        }
+        callerRun.remove();
+    }
+
+    private void checkCaller() {
+        String run = callerRun.get();
+        if (run == null) return;
+        int index = indexOf(activeId);
+        if (index < 0 || owner != Thread.currentThread() || !run.equals(missions.get(index).runId)) {
+            throw new IllegalStateException("Запуск уже остановлен");
+        }
+    }
+
+    synchronized boolean firstRequestFallback(Mission snapshot) {
+        checkCaller();
+        int i = indexOf(activeId);
+        if (i < 0 || !snapshot.runId.equals(missions.get(i).runId)) return false;
+        Mission m = missions.get(i).copy();
+        if (m.fallbackModel.isEmpty() || m.attempts != 1 || m.step != 0 || m.calls != 0 || !"[]".equals(m.protocol)
+                || m.needsReview() || !m.pendingDiagnosticId.isEmpty() || m.tools != 0) return false;
+        String old = m.model;
+        m.model = m.fallbackModel;
+        m.fallbackModel = "";
+        addEvent(m, event("route", "Разрешённая резервная модель", "", old + " → " + m.model, "", false));
+        replace(i,m);
+        snapshot.model = m.model;
+        snapshot.fallbackModel = "";
+        return true;
+    }
+
+    synchronized String bindMode(String requested) {
+        Mission mission = missions.get(requireIndex(activeId));
+        if (mission.workMode.isEmpty()) updateActive(m -> m.workMode = requested);
+        return missions.get(requireIndex(activeId)).workMode;
+    }
+
+    synchronized void runtimeState(String state, String detail) {
+        updateActive(mission -> {
+            mission.runtimeState = state;
+            mission.approvalDetail = clip(detail, 12_000);
+        });
+    }
+
+    synchronized void clarify(String id, String text) {
+        if (!id.equals(activeId) || id.isEmpty()) throw new IllegalStateException("Задача уже остановлена");
+        updateActive(mission -> {
+            String combined = mission.instructions.isEmpty() ? text : mission.instructions + "\n" + text;
+            if (combined.length() > 12_000) throw new IllegalArgumentException("Достигнут предел уточнений задачи.");
+            mission.instructions = combined;
+            addEvent(mission, event("user", "Уточнение", "", text, SUCCEEDED, false));
+        });
+    }
+
+    synchronized String instructions() {
+        int index = indexOf(activeId);
+        return index < 0 ? "" : missions.get(index).instructions;
+    }
+
+    synchronized JSONArray protocol() throws JSONException {
+        int index = requireIndex(activeId);
+        return new JSONArray(missions.get(index).protocol);
+    }
+
+    synchronized void checkpointProtocol(Iterable<JSONArray> groups) {
+        JSONArray array = new JSONArray();
+        for (JSONArray group : groups) array.put(group);
+        updateActive(mission -> mission.protocol = array.toString());
+    }
+
+    /** A provider call ID identifies one intent within a mission, even after its transcript was compacted. */
+    synchronized String uncertainMutation(String name, String digest) {
+        Mission mission = missions.get(requireIndex(activeId));
+        for (int i = mission.events.size() - 1; i >= 0; i--) {
+            Event event = mission.events.get(i);
+            if (UNKNOWN.equals(event.outcome) && event.requiresReview && name.equals(event.name)
+                    && event.reason.contains("inputs.sha256=" + digest)) return event.path;
+        }
+        return null;
+    }
+
+    synchronized boolean firstMutation(String id, String signature) {
+        Mission mission = missions.get(requireIndex(activeId));
+        String previous = mission.intents.get(id);
+        if (previous != null) {
+            if (!previous.equals(signature)) throw new IllegalStateException("Провайдер повторил ID с другими параметрами.");
+            return false;
+        }
+        if (mission.intents.size() >= 2048) throw new IllegalStateException("Достигнут предел записей операций задачи.");
+        updateActive(m -> m.intents.put(id, signature));
+        return true;
+    }
+
+    synchronized void prepareCall(int step, String id, String digest, String version) {
+        checkCaller();
+        currentCall = clip(id, 180);
+        callDigest = digest;
+        expectedVersion = clip(version, 100);
+        updateActive(mission -> mission.step = step);
+    }
+
+    /** Flushed only after approval and directly before the compare-and-set. No file contents are stored here. */
+    synchronized void expectFile(String project, String path, String before, String after) {
+        updateActive(mission -> {
+            for (int i = mission.events.size() - 1; i >= 0; i--) {
+                Event event = mission.events.get(i);
+                if (!STARTED.equals(event.outcome) || !event.requiresReview || !"action".equals(event.kind)) continue;
+                mission.fileAction = event.id;
+                mission.fileProject = project;
+                mission.filePath = path;
+                mission.fileBefore = ProjectHistory.hash(before);
+                mission.fileAfter = ProjectHistory.hash(after);
+                return;
+            }
+            throw new IllegalStateException("Отсутствует запись операции");
+        });
+    }
+
+    /** Compare a read-only observation to the exact persisted operation. Never apply or replay a patch here. */
+    synchronized void reconcileFile(Mission snapshot, String current) {
+        int index = requireIndex(snapshot.id);
+        Mission mission = missions.get(index).copy();
+        if (mission.fileAction.isEmpty() || !mission.fileAction.equals(snapshot.fileAction)
+                || activeId.equals(mission.id) || !mission.needsReview()) return;
+        String observed = ProjectHistory.hash(current);
+        for (int i = 0; i < mission.events.size(); i++) {
+            Event event = mission.events.get(i);
+            if (!mission.fileAction.equals(event.id) || !UNKNOWN.equals(event.outcome)) continue;
+            boolean desired = observed.equals(mission.fileAfter);
+            if (!desired && !observed.equals(mission.fileBefore)) return;
+            String detail = desired ? "Сверено после остановки. Файл соответствует ожидаемому результату."
+                    : "Сверено после остановки. Файл соответствует исходной версии.";
+            mission.events.set(i, event.completed(desired ? SUCCEEDED : INTERRUPTED, detail, "", desired).acknowledge());
+            if (desired) trackFileOutcome(mission, event, SUCCEEDED, detail, true);
+            if (desired && !mission.changedFiles.contains(event.path)) mission.changedFiles.add(event.path);
+            if (desired && mission.developerMode) {
+                mission.projectFilesChanged = true;
+                mission.diagnosticCompleted = false;
+                mission.lastProjectChange = System.currentTimeMillis();
+                mission.phaseStatus.put(VERIFICATION, WAITING);
+            }
+            mission.fileAction = "";
+            mission.reviewRequired = !mission.pendingDiagnosticId.isEmpty() || mission.events.stream().anyMatch(
+                    e -> e.requiresReview && !e.acknowledged && UNKNOWN.equals(e.outcome));
+            if (!mission.reviewRequired) stop(mission, PAUSED, mission.updated);
+            replace(index, mission);
+            return;
+        }
     }
 
     public synchronized void selectProject(String projectId) {
@@ -780,6 +1027,7 @@ public final class MissionStore {
         boolean current = checkStarted >= missions.get(index).lastProjectChange;
         updateActive(mission -> {
             if (mission.pendingDiagnosticId.equals(id)) mission.pendingDiagnosticId = "";
+            if (mission.reconcileJob.equals(id)) mission.reconcileJob = "";
             if (current) {
                 mission.diagnosticCompleted = SUCCEEDED.equals(outcome) || FAILED.equals(outcome);
                 recordPhase(mission, VERIFICATION, outcome);
@@ -845,7 +1093,13 @@ public final class MissionStore {
     /** Flush intent to disk before invoking an operation with externally visible effects. */
     public synchronized String startAction(String name, String path, boolean requiresReview) {
         if (activeId.isEmpty()) throw new IllegalStateException("Нет активной задачи");
-        Event event = event("action", name, path, "", STARTED, requiresReview);
+        Mission snapshot = missions.get(requireIndex(activeId));
+        String metadata = currentCall.isEmpty() ? "" : "run=" + snapshot.runId + " step=" + snapshot.step
+                + " toolCall=" + currentCall + " inputs.sha256=" + callDigest
+                + (expectedVersion.isEmpty() ? "" : " base=" + expectedVersion)
+                + (snapshot.projectId.isEmpty() ? "" : " project=" + snapshot.projectId);
+        Event event = event("action", name, path, "", STARTED, requiresReview)
+                .completed(STARTED, "", "", metadata, false);
         updateActive(mission -> {
             if (mission.reviewRequired) throw new IllegalStateException("Проверьте состояние предыдущей операции");
             mission.tools++;
@@ -878,15 +1132,18 @@ public final class MissionStore {
             for (int i = mission.events.size() - 1; i >= 0; i--) {
                 Event event = mission.events.get(i);
                 if (!event.id.equals(actionId) || !STARTED.equals(event.outcome)) continue;
+                trackFileOutcome(mission, event, outcome, detail, changed);
+                if (actionId.equals(mission.fileAction) && !UNKNOWN.equals(outcome)) mission.fileAction = "";
                 String preview = clip(patch, 24_000);
                 if (patch != null && patch.length() > 24_000) preview += "\n[Дальнейшие строки не сохранены]";
-                mission.events.set(i, event.completed(outcome, clip(detail, 900), preview, clip(reason, 1_200), changed));
+                mission.events.set(i, event.completed(outcome, clip(detail, 900), preview, clip(reason == null || reason.isEmpty() ? event.reason : event.reason.isEmpty() ? reason : event.reason + "\n" + reason, 1_200), changed));
                 if (SUCCEEDED.equals(outcome) && !event.name.startsWith("mission_")) {
                     mission.completedActions++;
                     if (mission.developerMode) {
                         switch (event.name) {
                             case "project_create": mission.projectCreated = true; break;
                             case "project_write": case "project_edit": case "project_delete": case "project_import":
+                            case "project_move": case "project_restore":
                                 mission.projectFilesChanged |= changed;
                                 if (changed) {
                                     mission.diagnosticCompleted = false;
@@ -915,6 +1172,33 @@ public final class MissionStore {
                 return;
             }
         });
+    }
+
+    /** A model checkpoint cannot resolve an observed write failure. Only a later applied change to this path can. */
+    private static void trackFileOutcome(Mission mission, Event event, String outcome, String detail, boolean changed) {
+        boolean edit = mission.developerMode ? "project_edit".equals(event.name) || "project_write".equals(event.name)
+                || "project_delete".equals(event.name) : "write_file".equals(event.name) || "edit_file".equals(event.name)
+                || "delete_file".equals(event.name);
+        if (!edit || event.path.isEmpty()) return;
+        if (FAILED.equals(outcome)) {
+            mission.unconfirmedWrites.put(event.path, clip(detail, 420));
+            increment(mission.writeFailuresThisAttempt, event.path);
+        } else if (SUCCEEDED.equals(outcome) && changed) {
+            mission.unconfirmedWrites.remove(event.path);
+            Integer count = mission.writeFailuresThisAttempt.remove(event.path);
+            if (count != null) mission.correctedWriteFailures += count;
+        }
+    }
+
+    synchronized String pendingWriteReport() {
+        Mission mission = missions.get(requireIndex(activeId));
+        if (mission.unconfirmedWrites.isEmpty()) return "";
+        StringBuilder report = new StringBuilder("Не подтверждены правки ").append(mission.unconfirmedWrites.size()).append(" файлов.");
+        for (Map.Entry<String, String> entry : mission.unconfirmedWrites.entrySet()) {
+            report.append('\n').append(entry.getKey()).append(" · ").append(entry.getValue());
+            if (report.length() > 3200) break;
+        }
+        return report.toString();
     }
 
     /** Compatibility with callers that only have the tool identifier. */
@@ -985,6 +1269,7 @@ public final class MissionStore {
         if (mission.startedAt > 0) mission.elapsedMillis += Math.max(0, elapsedUntil - mission.startedAt);
         mission.startedAt = 0;
         mission.updated = System.currentTimeMillis();
+        mission.runtimeState = status;
         mission.status = status;
         if (REVIEW.equals(status)) mission.reviewRequired = true;
         mission.phaseStatus.replaceAll((name, outcome) -> STARTED.equals(outcome) ? INTERRUPTED : outcome);
@@ -992,6 +1277,7 @@ public final class MissionStore {
     }
 
     public synchronized void finish(String status) {
+        checkCaller();
         int index = indexOf(activeId);
         if (index < 0) return;
         Mission mission = missions.get(index).copy();
@@ -1022,9 +1308,20 @@ public final class MissionStore {
         replace(index, mission);
     }
 
+    /** User-facing export. Damaged or future schemas may contain fields we cannot sanitize. */
+    synchronized void exportReadable(OutputStream output) throws IOException {
+        if (loadFailed) {
+            output.write("{\"error\":\"Файл задач недоступен. Исходная копия сохранена на устройстве.\"}"
+                    .getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        export(output);
+    }
+
+    /** Low-level recovery API also supports reading the original bytes of an unrecognized format. */
     public synchronized void export(OutputStream output) throws IOException {
         try {
-            byte[] data = loadFailed ? persistence.read() : encode();
+            byte[] data = loadFailed ? persistence.read() : encode(false);
             if (data == null) throw new IOException("Файл задач отсутствует");
             output.write(data);
             output.flush();

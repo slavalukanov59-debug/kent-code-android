@@ -32,11 +32,15 @@ final class ProjectService {
     private final SafeWorkspace workspace;
     private final WorkspaceZipExporter exporter;
     private final File cacheDir;
+    final ProjectHistory history;
+    final ProjectSearch search;
 
     ProjectService(SafeWorkspace workspace, File cacheDir) {
         this.workspace = workspace;
         this.exporter = new WorkspaceZipExporter(workspace);
         this.cacheDir = cacheDir;
+        this.history = new ProjectHistory(this, workspace);
+        this.search = new ProjectSearch(this);
     }
 
     public static final class TreePage {
@@ -167,7 +171,7 @@ final class ProjectService {
 
     public SafeWorkspace projectWorkspace(String project) throws IOException {
         synchronized (workspace) {
-            return new SafeWorkspace(workspace.projectPath(open(project)));
+            return new SafeWorkspace(workspace.projectPath(open(project)), workspace.stagingParent());
         }
     }
 
@@ -198,6 +202,9 @@ final class ProjectService {
                 continue;
             }
             WorkspaceZipExporter.Entry entry = current.next();
+            if (entry.directory && (entry.name.equals("node_modules") || entry.name.equals("build") ||
+                    entry.name.equals("out") || entry.name.equals(".idea") || entry.name.equals("__pycache__") ||
+                    entry.name.equals("target") || entry.name.equals(".venv"))) continue;
             if (position >= offset) {
                 if (result.size() == limit) return new TreePage(result, position, true);
                 String path = project.isEmpty() ? entry.relativePath : entry.relativePath.substring(project.length() + 1);
@@ -223,6 +230,10 @@ final class ProjectService {
         synchronized (workspace) {
             return workspace.applyProjectText(filePath(project, path), before, after);
         }
+    }
+
+    PreparedImport prepareDocuments(List<ProjectImporter.Document> selected) throws IOException {
+        return ProjectImporter.fromDocuments(this, stagingDirectory(), selected);
     }
 
     public PreparedImport prepareZip(InputStream input, String expectedSha256) throws IOException {

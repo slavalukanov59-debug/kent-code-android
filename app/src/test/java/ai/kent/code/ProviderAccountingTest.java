@@ -118,7 +118,9 @@ public final class ProviderAccountingTest {
         return (SharedPreferences) Proxy.newProxyInstance(SharedPreferences.class.getClassLoader(),
                 new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> {
                     switch (method.getName()) {
-                        case "getString": case "getInt": case "getLong":
+                        case "contains": return values.containsKey(args[0]);
+                        case "getAll": return new HashMap<>(values);
+                        case "getBoolean": case "getStringSet": case "getString": case "getInt": case "getLong":
                             return values.getOrDefault(args[0], args[1]);
                         case "edit":
                             return editor(values);
@@ -133,13 +135,13 @@ public final class ProviderAccountingTest {
         return (SharedPreferences.Editor) Proxy.newProxyInstance(SharedPreferences.Editor.class.getClassLoader(),
                 new Class<?>[]{SharedPreferences.Editor.class}, (proxy, method, args) -> {
                     switch (method.getName()) {
-                        case "putString": case "putInt": case "putLong":
+                        case "putBoolean": case "putStringSet": case "putString": case "putInt": case "putLong":
                             changes.put((String) args[0], args[1]);
                             return proxy;
                         case "remove":
                             changes.put((String) args[0], null);
                             return proxy;
-                        case "commit":
+                        case "apply": case "commit":
                             changes.forEach((key, value) -> {
                                 if (value == null) values.remove(key);
                                 else values.put(key, value);

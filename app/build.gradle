@@ -9,6 +9,9 @@ def syncLabSource = tasks.register('syncLabSource', Sync) {
                 'app/src/main/AndroidManifest.xml', 'app/build.gradle', 'build.gradle'
         into 'lab-source'
     }
+    from(rootProject.file('tools/kent_bridge_server.py')) {
+        into 'termux'
+    }
     into labAssets
 }
 
@@ -54,6 +57,7 @@ tasks.named('preBuild').configure {
 }
 
 dependencies {
+    implementation 'com.google.code.gson:gson:2.11.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }

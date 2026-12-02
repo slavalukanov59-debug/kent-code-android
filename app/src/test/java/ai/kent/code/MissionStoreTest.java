@@ -199,6 +199,77 @@ public final class MissionStoreTest {
         assertTrue(restored.active().pendingDiagnosticId.isEmpty());
     }
 
+    @Test public void onlyOneWorkerCanClaimARunAndAnOldGenerationCannotResume() throws Exception {
+        MissionStore store = new MissionStore(new MemoryFile());
+        MissionStore.Mission first = store.begin("Задача", "ai_flex", "m");
+        assertTrue(store.claim(first));
+        java.util.concurrent.FutureTask<Boolean> concurrent = new java.util.concurrent.FutureTask<>(() -> store.claim(first));
+        new Thread(concurrent).start();
+        assertFalse(concurrent.get());
+        store.finish(MissionStore.PAUSED);
+        store.release();
+        MissionStore.Mission second = store.resume(first.id, "ai_flex", "m");
+        assertFalse(first.runId.equals(second.runId));
+        assertFalse(store.claim(first));
+        assertTrue(store.claim(second));
+        store.release();
+    }
+
+    @Test public void interruptedWriteIsReconciledWithoutRepeatingIt() {
+        MemoryFile disk = new MemoryFile();
+        MissionStore store = new MissionStore(disk);
+        MissionStore.Mission task = store.begin("Правка", "ai_flex", "m", "", true, "demo");
+        String operation = store.startAction("project_edit", "demo/main.js", true);
+        store.expectFile("demo", "main.js", "old", "new");
+        MissionStore restarted = new MissionStore(disk);
+        restarted.recoverInterrupted();
+        MissionStore.Mission unknown = restarted.find(task.id);
+        restarted.reconcileFile(unknown, "someone else's edit");
+        assertTrue(restarted.find(task.id).needsReview());
+        restarted.reconcileFile(unknown, "new");
+        MissionStore.Mission checked = restarted.find(task.id);
+        assertFalse(checked.needsReview());
+        assertEquals(MissionStore.PAUSED, checked.status);
+        assertTrue(checked.events.stream().anyMatch(e -> e.id.equals(operation) && MissionStore.SUCCEEDED.equals(e.outcome)));
+        assertTrue(checked.projectFilesChanged);
+        assertFalse(checked.diagnosticCompleted);
+    }
+
+    @Test public void processDeathAtApprovalNeverGrantsTheOperation() {
+        MemoryFile disk = new MemoryFile();
+        MissionStore store = new MissionStore(disk);
+        MissionStore.Mission first = store.begin("Правка", "ai_flex", "m");
+        String op = store.startAction("project_edit", "demo/test", true);
+        store.runtimeState(MissionStore.APPROVAL, "Изменить строку");
+        MissionStore restarted = new MissionStore(disk);
+        restarted.recoverInterrupted();
+        MissionStore.Mission saved = restarted.find(first.id);
+        assertEquals(MissionStore.PAUSED, saved.status);
+        assertTrue(saved.resumePrompt().contains("Изменить строку"));
+        assertTrue(saved.events.stream().anyMatch(e -> e.id.equals(op) && MissionStore.INTERRUPTED.equals(e.outcome)));
+    }
+
+    @Test public void closedGroupsAndClarificationSurviveRestartWithoutLeakingOpaqueItemsInExport() throws Exception {
+        MemoryFile disk = new MemoryFile();
+        MissionStore store = new MissionStore(disk);
+        MissionStore.Mission first = store.begin("Исправить", "ai_flex", "m");
+        org.json.JSONArray group = new org.json.JSONArray().put(new JSONObject().put("role", "assistant")
+                .put("_kentNative", "opaque-signed-items")).put(new JSONObject().put("role", "tool"));
+        store.checkpointProtocol(List.of(group));
+        store.clarify(first.id, "Сохрани лицензию");
+        ByteArrayOutputStream exported = new ByteArrayOutputStream();
+        store.export(exported);
+        assertFalse(exported.toString(StandardCharsets.UTF_8.name()).contains("opaque-signed-items"));
+        MissionStore restored = new MissionStore(disk);
+        restored.recoverInterrupted();
+        restored.resume(first.id, "ai_flex", "m");
+        assertEquals("Сохрани лицензию", restored.instructions());
+        assertEquals(group.toString(), restored.protocol().getJSONArray(0).toString());
+        restored.finish(MissionStore.PAUSED);
+        restored.resume(first.id, "openrouter", "m2");
+        assertEquals(0, restored.protocol().length());
+    }
+
     @Test public void corruptedLedgerIsPreservedAndRawExportRemainsAvailable() throws Exception {
         MemoryFile file = new MemoryFile();
         file.bytes = "{broken".getBytes(StandardCharsets.UTF_8);

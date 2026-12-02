@@ -75,6 +75,8 @@ public class DeveloperGitHubFlowTest {
                             new JSONObject().put("commit", new JSONObject().put("oid", FIX)))).toString();
                 }
                 if (path.equals(ROOT)) return new JSONObject().put("default_branch", "main").toString();
+                if (path.equals(ROOT + "/branches/" + BRANCH))
+                    return new JSONObject().put("name", BRANCH).put("protected", false).toString();
                 if (path.equals(ROOT + "/git/ref/heads/" + BRANCH)) {
                     if (writes.isEmpty()) throw new GitHubClient.ApiException(404, "Missing ref");
                     return reference();

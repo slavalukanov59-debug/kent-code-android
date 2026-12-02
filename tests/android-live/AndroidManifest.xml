@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.kent.livemodelqa">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <application android:hasCode="true" android:label="KENT live QA"/>
+    <instrumentation android:name="ai.kent.code.LiveReadProbe" android:targetPackage="ai.kent.code.preview"/>
+</manifest>

@@ -42,13 +42,15 @@ final class DiagnosticsStore {
         public final boolean mayStillBeRunning;
         final String missionId;
         final String fingerprint;
+        final String snapshotSha;
 
-        private Record(String id, String missionId, String fingerprint, String command, String directory,
+        private Record(String id, String missionId, String fingerprint, String snapshotSha, String command, String directory,
                        String status, String stdout, String stderr, String detail, Integer exitCode,
                        long startedAt, long finishedAt, boolean mayStillBeRunning) {
             this.id = id;
             this.missionId = missionId;
             this.fingerprint = fingerprint;
+            this.snapshotSha = snapshotSha;
             this.command = command;
             this.directory = directory;
             this.status = status;
@@ -62,17 +64,19 @@ final class DiagnosticsStore {
         }
 
         static Record starting(String missionId, String command, String directory) {
-            return new Record(UUID.randomUUID().toString(), missionId, "", command, directory,
+            return new Record(UUID.randomUUID().toString(), missionId, "", "", command, directory,
                     "PREPARING", "", "", "Подготовка проверки.", null, System.currentTimeMillis(), 0, false);
         }
 
-        Record running(String fingerprint) {
-            return new Record(id, missionId, fingerprint, command, directory, "RUNNING", "", "",
+        Record running(String fingerprint) { return running(fingerprint, ""); }
+
+        Record running(String fingerprint, String snapshotSha) {
+            return new Record(id, missionId, fingerprint, snapshotSha, command, directory, "RUNNING", "", "",
                     "Ожидание результата Termux.", null, startedAt, 0, false);
         }
 
         Record observed(CommandResult result, String fingerprint) {
-            return new Record(id, missionId, fingerprint, command, directory, result.status.name(), result.stdout,
+            return new Record(id, missionId, fingerprint, snapshotSha, command, directory, result.status.name(), result.stdout,
                     result.stderr, result.detail, result.exitCode, startedAt, System.currentTimeMillis(), result.mayStillBeRunning());
         }
 
@@ -81,6 +85,8 @@ final class DiagnosticsStore {
                     .put("status", status).put("stdout", stdout).put("stderr", stderr).put("detail", detail)
                     .put("exit_code", exitCode == null ? JSONObject.NULL : exitCode)
                     .put("started_at", startedAt).put("finished_at", finishedAt)
+                    .put("duration_ms", finishedAt == 0 ? JSONObject.NULL : Math.max(0, finishedAt - startedAt))
+                    .put("snapshot_sha256", snapshotSha)
                     .put("may_still_be_running", mayStillBeRunning);
         }
 
@@ -100,7 +106,7 @@ final class DiagnosticsStore {
         }
 
         private static Record read(JSONObject data) throws JSONException {
-            return new Record(data.getString("job_id"), data.getString("mission_id"), data.getString("fingerprint"),
+            return new Record(data.getString("job_id"), data.getString("mission_id"), data.getString("fingerprint"), data.optString("snapshot_sha256"),
                     data.getString("command"), data.getString("directory"), data.getString("status"),
                     data.getString("stdout"), data.getString("stderr"), data.getString("detail"),
                     data.isNull("exit_code") ? null : data.getInt("exit_code"), data.getLong("started_at"),

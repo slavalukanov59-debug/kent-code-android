@@ -30,17 +30,25 @@ public final class CreditBalance {
     }
 
     public static Result query(String provider, String apiKey) {
-        String endpoint;
-        if ("ai_flex".equals(provider)) {
-            // The provider's CCSwitch example authenticates this endpoint with the inference key.
-            endpoint = "https://ai-flex.online/v1/usage";
-        } else if ("openrouter".equals(provider)) {
-            endpoint = "https://openrouter.ai/api/v1/credits";
-        } else {
-            return unavailable("Провайдер баланса не поддерживается.");
-        }
         try {
             ApiKeyValidator.check(apiKey);
+            if ("ai_flex".equals(provider))
+                return read("ai_flex", "https://ai-flex.online/v1/usage", apiKey);
+            if ("openrouter".equals(provider)) {
+                Result key = read("openrouter_key", "https://openrouter.ai/api/v1/key", apiKey);
+                if (key.available) return key;
+                Result credits = read("openrouter", "https://openrouter.ai/api/v1/credits", apiKey);
+                if (credits.available) return credits;
+                return unavailable(key.details + "\n" + credits.details);
+            }
+            return unavailable("API баланса для этого подключения отсутствует.");
+        } catch (Exception failure) {
+            return unavailable("Не удалось получить баланс. Проверьте ключ и кабинет провайдера.");
+        }
+    }
+
+    private static Result read(String provider, String endpoint, String apiKey) {
+        try {
             HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
             try {
                 connection.setRequestMethod("GET");
@@ -54,7 +62,7 @@ public final class CreditBalance {
                 if (status == 401 || status == 403) {
                     return unavailable("openrouter".equals(provider)
                             ? "API баланса OpenRouter требует ключ управления. Баланс доступен в кабинете."
-                            : "AI-FLEX не предоставил баланс для этого API-ключа.");
+                            : "Доступ к данным ключа не подтверждён.");
                 }
                 if (status != 200) return unavailable("API баланса вернул HTTP " + status + ".");
                 String contentType = connection.getContentType();
@@ -69,7 +77,7 @@ public final class CreditBalance {
                             return unavailable("Ответ API баланса превышает допустимый размер.");
                         output.write(buffer, 0, size);
                     }
-                    return parse(provider, new JSONObject(output.toString(StandardCharsets.UTF_8.name())));
+                    return parse(provider, ProviderJson.object(output.toString(StandardCharsets.UTF_8.name())));
                 }
             } finally {
                 connection.disconnect();
@@ -87,6 +95,19 @@ public final class CreditBalance {
             String unit = data.optString("unit", "USD");
             if (remaining != null && unit.matches("[A-Z]{3}"))
                 return available(remaining, unit, "AI-FLEX /v1/usage");
+        }
+        if ("openrouter_key".equals(provider)) {
+            JSONObject key = data.optJSONObject("data");
+            if (key != null) {
+                BigDecimal left = ProviderUsage.amount(key.opt("limit_remaining"));
+                BigDecimal spent = ProviderUsage.amount(key.opt("usage"));
+                if (left != null && left.signum() >= 0)
+                    return new Result("Остаток лимита ключа: " + left.toPlainString() + " USD", true,
+                            "Лимит ключа OpenRouter /api/v1/key"
+                            + (spent == null ? "" : "\nИспользовано ключом: " + spent.toPlainString() + " USD"));
+                if (spent != null && spent.signum() >= 0) return unavailable("Использовано ключом: "
+                        + spent.toPlainString() + " USD. Сведения об остатке отсутствуют.");
+            }
         }
         if ("openrouter".equals(provider)) {
             JSONObject credits = data.optJSONObject("data");

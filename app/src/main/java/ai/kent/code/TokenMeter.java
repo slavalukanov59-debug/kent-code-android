@@ -74,8 +74,11 @@ public final class TokenMeter {
         return new Snapshot(prefs);
     }
 
-    public synchronized void begin(String provider, String model) {
+    public synchronized void begin(String provider, String model) { begin(provider, model, provider); }
+
+    synchronized void begin(String provider, String model, String kind) {
         prefs.edit()
+                .putString("provider_kind",kind)
                 .putString("provider", provider)
                 .putString("status", "выполняется")
                 .putString("requested_model", model)
@@ -97,7 +100,7 @@ public final class TokenMeter {
     /** Called for a successful response before executing the returned tool calls. */
     public synchronized Snapshot record(JSONObject response) {
         Snapshot prior = snapshot();
-        ProviderUsage usage = new ProviderUsage(prior.provider, response);
+        ProviderUsage usage = new ProviderUsage(prefs.getString("provider_kind",prior.provider), response);
         SharedPreferences.Editor edit = prefs.edit()
                 .putString("reported_model", usage.model)
                 .putInt("calls", increment(prior.calls))

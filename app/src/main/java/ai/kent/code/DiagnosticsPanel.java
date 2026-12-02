@@ -98,6 +98,7 @@ final class DiagnosticsPanel {
                 .append(status(record));
         if (record.startedAt > 0) details.append("\nЗапуск ").append(date(record.startedAt));
         if (record.finishedAt > 0) details.append("\nОкончание ").append(date(record.finishedAt));
+        if (!record.snapshotSha.isEmpty()) details.append("\nСнимок SHA-256 ").append(record.snapshotSha);
         if (record.mayStillBeRunning) details.append("\nЗавершение процесса Termux не подтверждено.");
         if (!record.detail.trim().isEmpty()) details.append("\n\n").append(record.detail);
         details.append("\n\nstdout\n").append(record.stdout.isEmpty() ? "Нет вывода" : record.stdout);
@@ -109,6 +110,11 @@ final class DiagnosticsPanel {
         scroll.addView(body);
         AlertDialog.Builder builder = new AlertDialog.Builder(activity).setTitle("Результат проверки")
                 .setView(scroll).setPositiveButton("Закрыть", null);
+        if (!record.snapshotSha.isEmpty() && !active(record)) {
+            builder.setPositiveButton("Файлы проверки", (window, which) -> activity.startActivity(
+                    new android.content.Intent(activity, TerminalOutputActivity.class).putExtra("job_id", record.id)));
+            builder.setNegativeButton("Закрыть", null);
+        }
         if (cancel != null && active(record)) {
             builder.setNeutralButton("Остановить", (window, which) -> cancel.accept(record.id));
         }

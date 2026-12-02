@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.kent.uiqa">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:hasCode="true" android:label="KENT UI fixture" />
+    <instrumentation android:name="dev.kent.uiqa.ComposerProbe" android:targetPackage="ai.kent.code.preview" />
+</manifest>

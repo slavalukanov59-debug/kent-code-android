@@ -19,6 +19,7 @@ final class KentLocalData {
     final LocalTermuxBridge localTermux;
     final HeadlessTermux headless;
     final TerminalTools terminal;
+    final AgentRuntime runtime;
 
     private KentLocalData(Context context) throws IOException {
         workspace = new SafeWorkspace(new File(context.getFilesDir(), "workspace"));
@@ -35,6 +36,8 @@ final class KentLocalData {
                 context.getCacheDir());
         if (!missions.loadFailed()) missions.recoverInterrupted();
         tokens.recoverInterrupted();
+        BudgetController.recoverInterrupted(keys);
+        runtime = new AgentRuntime(context, this);
     }
 
     static synchronized KentLocalData get(Context context) throws IOException {

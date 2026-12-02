@@ -80,6 +80,7 @@ final class GitHubPanel implements AutoCloseable {
         add(form, repo);
         add(form, ref);
         add(form, path);
+        add(form, button("Область доступа агента", false, this::scopeDialog));
 
         row(form, button("Файлы", false, () -> read((client, r, b, p) -> client.contents(r, b, p))),
                 button("Дерево", false, () -> read((client, r, b, p) -> client.tree(r, b))),
@@ -126,6 +127,38 @@ final class GitHubPanel implements AutoCloseable {
         executor.shutdownNow();
         if (dialog != null) dialog.dismiss();
         pending = null;
+    }
+
+    private void scopeDialog() {
+        String project = secrets.developerProject();
+        GitHubScope current;
+        try { current = GitHubScope.load(secrets, project); }
+        catch (IOException error) { setStatus(error.getMessage(), true); return; }
+        String proposedRepo = value(repo).trim();
+        String proposedRef = value(ref).trim();
+        String projectName = project.isEmpty() ? "задачи без выбранного проекта" : project;
+        String next = proposedRepo + " · " + (proposedRef.isEmpty() ? "все ветки" : proposedRef + " (зафиксировать SHA)");
+        String info = "Локальный проект: " + projectName + "\nТекущая область: "
+                + (current == null ? "отдельная область не задана" : current.describe())
+                + "\n\n" + (proposedRepo.isEmpty() ? "Введите репозиторий в панели GitHub. Ветка необязательна."
+                : "Разрешить агенту: " + next)
+                + "\nСрок действия — до отзыва. Для записи на GitHub запрашивается подтверждение изменения.";
+        AlertDialog.Builder selection = new AlertDialog.Builder(activity).setTitle("Область доступа агента")
+                .setMessage(info).setNegativeButton("Закрыть", null)
+                .setNeutralButton("Отозвать", (d, w) -> {
+                    try {
+                        GitHubScope.revoke(secrets, project);
+                        setStatus("Доступ агента к GitHub отозван для " + projectName + ".", false);
+                    } catch (Exception failure) { setStatus(friendlyError(failure), true); }
+                });
+        if (!proposedRepo.isEmpty()) selection.setPositiveButton("Разрешить", (d, w) ->
+                submit(() -> client().resolveScope(proposedRepo, proposedRef), scope -> {
+                    try {
+                        scope.save(secrets, project);
+                        setStatus("Разрешено для " + projectName + ": " + scope.describe(), false);
+                    } catch (Exception failure) { setStatus(friendlyError(failure), true); }
+                }));
+        dialog = selection.show();
     }
 
     private String tokenLabel() {

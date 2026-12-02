@@ -37,6 +37,7 @@ final class GitHubAgentTools {
     private final MissionStore missions;
     private final KentAgent.Events events;
     private final AtomicReference<GitHubClient> activeClient = new AtomicReference<>();
+    private String[] protectedValues = new String[0];
 
     GitHubAgentTools(ClientSource clients, MissionStore missions, KentAgent.Events events) {
         this.clients = clients;
@@ -46,8 +47,16 @@ final class GitHubAgentTools {
 
     Result execute(String name, JSONObject args, String apiKey) {
         try {
+            SecureKeyStore settings = events.settings();
+            if (settings != null) {
+                try { protectedValues = settings.exportSecrets(); }
+                catch (RuntimeException unavailable) {
+                    return new Result("Не удалось проверить сохранённые ключи. Действие GitHub остановлено.", false, true);
+                }
+            }
             return run(name, args, apiKey);
         } finally {
+            protectedValues = new String[0];
             activeClient.set(null);
         }
     }
@@ -59,6 +68,7 @@ final class GitHubAgentTools {
 
     private GitHubClient client() throws Exception {
         GitHubClient client = clients.get();
+        client.protectCredentials(protectedValues);
         activeClient.set(client);
         if (events.cancelled()) client.cancel();
         return client;
@@ -66,17 +76,30 @@ final class GitHubAgentTools {
 
     private Result run(String name, JSONObject args, String apiKey) {
         boolean mutation = isMutation(name);
-        String repository = SensitiveData.redact(args.optString("repository"), apiKey);
+        String repository = redact(args.optString("repository"), apiKey);
         if (events.cancelled()) return new Result("Действие остановлено.", false, true);
-        if (mutation) return write(name, args, repository, apiKey);
+        GitHubScope scope;
+        GitHubClient.Result scopedResult;
+        MissionStore.Mission mission = missions.active();
+        try {
+            scope = GitHubScope.forMission(events.settings(), mission);
+            args = new JSONObject(args.toString());
+            scopedResult = scope == null ? null : scope.bind(name, args);
+        } catch (Exception denied) {
+            return failed(start(name, repository, false), denied, apiKey, false, "");
+        }
+        if (mutation) return write(name, args, repository, apiKey, mission, scope);
 
         String target = repository;
         if (args.opt("path") instanceof String)
-            target += " · " + SensitiveData.redact(args.optString("path"), apiKey);
+            target += " · " + redact(args.optString("path"), apiKey);
         String id = start(name, target, false);
         try {
             rejectSensitiveArgs(args, apiKey);
-            String output = format(read(client(), name, args, apiKey), apiKey);
+            GitHubClient.Result result = scopedResult != null ? scopedResult : read(client(), name, args, apiKey,
+                    scope == null ? "" : scope.sha);
+            GitHubScope.ensureCurrent(events.settings(), mission, scope);
+            String output = format(result, apiKey);
             missions.finishAction(id, MissionStore.SUCCEEDED, output, false);
             return new Result(output, false, false);
         } catch (Exception error) {
@@ -84,7 +107,8 @@ final class GitHubAgentTools {
         }
     }
 
-    private Result write(String name, JSONObject args, String repository, String apiKey) {
+    private Result write(String name, JSONObject args, String repository, String apiKey,
+                         MissionStore.Mission mission, GitHubScope scope) {
         GitHubClient client;
         GitHubClient.Change change;
         try {
@@ -95,7 +119,7 @@ final class GitHubAgentTools {
             return failed(start(name, repository, false), error, apiKey, false, "");
         }
 
-        String preview = SensitiveData.redact(change.preview, apiKey);
+        String preview = redact(change.preview, apiKey);
         String target = change.repo + " · " + change.branch;
         boolean approved = !events.cancelled() && events.approve(change.title + " · GitHub", preview);
         if (!approved || events.cancelled()) {
@@ -113,11 +137,15 @@ final class GitHubAgentTools {
         }
         GitHubClient.Result result;
         try {
-            result = client.apply(change);
+            result = client.apply(change, () -> GitHubScope.ensureCurrent(events.settings(), mission, scope));
         } catch (Exception error) {
             return failed(id, error, apiKey, true, preview);
         }
         String output = format(result, apiKey);
+        if ("github_commit_changes".equals(name)) {
+            try { GitHubScope.observedCommit(events.settings(), mission, scope, result); }
+            catch (Exception changed) { output += "\nПрава на новый SHA требуют обновления в разделе GitHub."; }
+        }
         boolean committed = "github_commit_changes".equals(name);
         missions.finishAction(id, MissionStore.SUCCEEDED, output, false, preview,
                 committed ? optional(args, "message") : "");
@@ -130,7 +158,7 @@ final class GitHubAgentTools {
         String outcome = unknown ? MissionStore.UNKNOWN
                 : events.cancelled() ? MissionStore.INTERRUPTED : MissionStore.FAILED;
         String detail = unknown ? "GitHub не подтвердил итог операции. Проверьте ветку, коммиты или PR перед повтором."
-                : friendlyError(error, apiKey);
+                : redact(friendlyError(error, apiKey), apiKey);
         missions.finishAction(id, outcome, detail, false, preview);
         return new Result(detail, unknown, true);
     }
@@ -141,8 +169,16 @@ final class GitHubAgentTools {
         return id;
     }
 
-    private static String format(GitHubClient.Result result, String apiKey) {
-        return SensitiveData.redact(result.title + "\n" + result.link + "\n" + result.text, apiKey);
+    private String format(GitHubClient.Result result, String apiKey) {
+        return redact(result.title + "\n" + result.link + "\n" + result.text, apiKey);
+    }
+
+    private String redact(String text, String apiKey) {
+        String clean = SensitiveData.redact(text, apiKey);
+        for (String value : protectedValues) {
+            if (value != null && !value.isEmpty()) clean = clean.replace(value, "[секрет скрыт]");
+        }
+        return clean;
     }
 
     private static String friendlyError(Exception error, String apiKey) {
@@ -162,7 +198,7 @@ final class GitHubAgentTools {
                 || "github_create_pull_request".equals(name);
     }
 
-    private static GitHubClient.Result read(GitHubClient client, String name, JSONObject args, String apiKey) throws Exception {
+    private static GitHubClient.Result read(GitHubClient client, String name, JSONObject args, String apiKey, String allowedSha) throws Exception {
         if ("github_list_repos".equals(name))
             return client.repositories(optional(args, "owner"), integer(args, "page", 1));
         String repo = required(args, "repository");
@@ -184,7 +220,7 @@ final class GitHubAgentTools {
                         integer(args, "file_offset", 0), integer(args, "patch_offset", 0), apiKey);
             case "github_get_workflow_status":
                 return client.workflowStatus(repo, optional(args, "branch"), optional(args, "head_sha"),
-                        longValue(args, "run_id", 0), integer(args, "page", 1));
+                        longValue(args, "run_id", 0), integer(args, "page", 1), allowedSha);
             default:
                 throw new IllegalArgumentException("Инструмент GitHub недоступен.");
         }
@@ -196,7 +232,7 @@ final class GitHubAgentTools {
             case "github_create_branch":
                 return client.prepareBranch(repo, optional(args, "source_ref"), required(args, "branch"));
             case "github_commit_changes":
-                return client.prepareCommit(repo, required(args, "branch"), required(args, "message"), edits(args));
+                return client.prepareCommit(repo, required(args, "branch"), required(args, "message"), edits(args), optional(args, "expected_head_sha"));
             case "github_create_pull_request":
                 return client.preparePullRequest(repo, required(args, "head"), optional(args, "base"),
                         required(args, "title"), optional(args, "body"));
@@ -286,6 +322,18 @@ final class GitHubAgentTools {
         }
     }
 
+    void addAllowedSchemas(JSONArray output) throws JSONException {
+        GitHubScope scope;
+        try { scope = GitHubScope.forMission(events.settings(), missions.active()); }
+        catch (IOException missing) { return; }
+        JSONArray schemas = new JSONArray();
+        addSchemas(schemas);
+        for (int i = 0; i < schemas.length(); i++) {
+            JSONObject schema = schemas.getJSONObject(i);
+            if (scope == null || scope.advertises(schema.getJSONObject("function").getString("name"))) output.put(schema);
+        }
+    }
+
     static void addSchemas(JSONArray tools) throws JSONException {
         JSONObject edit = new JSONObject().put("type", "object").put("properties",
                         properties("path", "content", "old_text", "new_text", "reason")
@@ -311,12 +359,12 @@ final class GitHubAgentTools {
                                 .put("patch_offset", KentAgent.property("integer")), "repository", "head"))
                 .put(KentAgent.tool("github_create_branch", "Preview and ask the user to create a separate branch from a specific ref or the default branch.",
                         properties("repository", "source_ref", "branch"), "repository", "branch"))
-                .put(KentAgent.tool("github_commit_changes", "Review one atomic text commit on a working branch. Per file, give content, old_text/new_text for an exact edit, or delete=true.",
-                        properties("repository", "branch", "message").put("changes",
+                .put(KentAgent.tool("github_commit_changes", "Review one atomic text commit on a working branch. Set expected_head_sha to the SHA of the working copy. Per file, give content, old_text/new_text for an exact edit, or delete=true.",
+                        properties("repository", "branch", "message", "expected_head_sha").put("changes",
                                 new JSONObject().put("type", "array").put("items", edit)), "repository", "branch", "message", "changes"))
                 .put(KentAgent.tool("github_create_pull_request", "Preview and ask the user to open a draft PR from head to base. Omit base for the default branch.",
                         properties("repository", "head", "base", "title", "body"), "repository", "head", "title"))
-                .put(KentAgent.tool("github_get_workflow_status", "Read actual GitHub Actions status by branch, head_sha or run_id. An empty result means no reported run.",
+                .put(KentAgent.tool("github_get_workflow_status", "Read actual GitHub Actions status by branch, head_sha or run_id. With run_id also list artifact sizes, availability and links. An empty result means no reported run.",
                         properties("repository", "branch", "head_sha").put("run_id", KentAgent.property("integer"))
                                 .put("page", KentAgent.property("integer")), "repository"));
     }

@@ -220,6 +220,51 @@ final class ProjectImporter {
         }
     }
 
+    interface DocumentSource { InputStream open() throws IOException; }
+    record Document(String name, DocumentSource content) {}
+
+    static ProjectService.PreparedImport fromDocuments(ProjectService owner, Path cache,
+            List<Document> selected) throws IOException {
+        if (selected.isEmpty() || selected.size() > 256)
+            throw new IOException("Выберите от одного до 256 документов");
+        Path stage = Files.createTempDirectory(cache, "project-");
+        try {
+            List<ProjectService.ImportEntry> entries = new ArrayList<>();
+            Set<String> names = new HashSet<>();
+            byte[] buffer = new byte[65536];
+            long total = 0, cap = Math.min(ZIP_INPUT_LIMIT, cache.toFile().getUsableSpace());
+            int skipped = 0;
+            for (Document document : selected) {
+                checkInterrupted();
+                String name = document.name();
+                if (name == null || name.contains("/") || !SafeWorkspace.validComponent(name))
+                    throw new IOException("Некорректное имя выбранного документа");
+                if (!checkPath(name)) { skipped++; continue; }
+                if (!names.add(name)) throw new IOException("Два выбранных документа имеют имя " + name);
+                long bytes = 0;
+                try (InputStream source = document.content().open()) {
+                    if (source == null) throw new IOException("Поставщик не вернул содержимое " + name);
+                    try (OutputStream destination = Files.newOutputStream(stage.resolve(name), StandardOpenOption.CREATE_NEW)) {
+                        int n;
+                        while ((n = source.read(buffer)) != -1) {
+                            checkInterrupted();
+                            if (n > cap - total) throw new IOException("Недостаточно места или превышен лимит импорта 512 МиБ");
+                            destination.write(buffer, 0, n);
+                            total += n;
+                            bytes += n;
+                        }
+                    }
+                }
+                entries.add(new ProjectService.ImportEntry(name, bytes, false));
+            }
+            if (entries.isEmpty()) throw new IOException("Среди выбранных документов нет доступных файлов проекта");
+            return prepared(owner, stage, entries, total, entries.size(), skipped, "", "Копия выбранных документов");
+        } catch (IOException | RuntimeException failure) {
+            cleanup(stage, failure);
+            throw failure;
+        }
+    }
+
     static ProjectService.PreparedImport fromGitHub(ProjectService owner, Path cache, GitHubClient client,
             String repository, String ref) throws Exception {
         GitHubClient.RepositorySnapshot snapshot = client.snapshot(repository, ref);

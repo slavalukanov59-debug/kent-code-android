@@ -291,6 +291,8 @@ final class ChatTimeline extends ListView {
             String stripped = paragraph.trim();
             if (stripped.isEmpty()) return;
             TextView body = label(stripped, 14, MainActivity.WHITE, false);
+            body.setTypeface(Typeface.SANS_SERIF);
+            body.setText(ChatMarkdown.format(stripped));
             body.setTextIsSelectable(true);
             contents.addView(body);
         }
@@ -311,6 +313,17 @@ final class ChatTimeline extends ListView {
             params.topMargin = dp(4);
             params.bottomMargin = dp(4);
             contents.addView(horizontal, params);
+            Button copy = new Button(getContext());
+            copy.setText("Копировать код");
+            copy.setAllCaps(false);
+            copy.setOnClickListener(v -> {
+                android.content.ClipboardManager clipboard = getContext().getSystemService(android.content.ClipboardManager.class);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Код", code));
+                    android.widget.Toast.makeText(getContext(), "Код скопирован", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+            contents.addView(copy);
         }
     }
 }

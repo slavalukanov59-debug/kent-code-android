@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import uuid
 
 HELLO = b"KENT-BRIDGE-2"
 ADDRESS = ("127.0.0.1", 47883)
@@ -79,7 +80,11 @@ def read_signed(sock, key, client_nonce, server_nonce):
 
 
 def health(key, **fields):
-    payload = json.dumps(dict(mode="health", **fields)).encode()
+    return query(key, dict(mode="health", **fields))
+
+
+def query(key, fields):
+    payload = json.dumps(fields).encode()
     with socket.create_connection(ADDRESS, timeout=5) as sock:
         client_nonce, server_nonce, legit = challenge(sock, key)
         assert legit
@@ -95,7 +100,7 @@ def snapshot(files):
     return data.getvalue()
 
 
-def developer_request(sock, key, program, check, inputs, archive=None, *, digest=None, timeout=10, argv=None):
+def developer_request(sock, key, program, check, inputs, archive=None, *, digest=None, timeout=10, argv=None, execution_id=None, issued=None, outputs=None):
     client_nonce, server_nonce, legit = challenge(sock, key)
     assert legit
     if argv is None:
@@ -105,6 +110,8 @@ def developer_request(sock, key, program, check, inputs, archive=None, *, digest
         except ValueError:
             argv = []
     request = dict(mode="developer", program=program, check=check, inputs=inputs, argv=argv, workDir=".", timeout=timeout)
+    if execution_id is not None:
+        request.update(mode="developer_v2", executionId=execution_id, issuedAt=issued, outputs=outputs or [])
     if archive is not None:
         request.update(archiveBytes=len(archive), archiveSha256=digest or hashlib.sha256(archive).hexdigest())
     payload = json.dumps(request).encode()
@@ -274,6 +281,71 @@ class CancellationTest(unittest.TestCase):
             result = read_signed(sock, token, *nonces)
             assert result["status"] == "cancelled" and result["exitCode"] is not None and not result["detached"], result
 
+        info = query(token, {"mode": "capabilities"})
+        assert info["protocolVersion"] == 2 and info["freeBytes"] > 0 and "python3" in info["executables"]
+        assert info["os"] and info["arch"] and info["isolation"] == "same Termux UID"
+        execution = str(uuid.uuid4())
+        issued = int(time.time())
+        count = home / "receipt-count"
+        fixture = ("import unittest\nfrom pathlib import Path\nclass Run(unittest.TestCase):\n"
+                   "    def test_once(self):\n"
+                   f"        with Path({str(count)!r}).open('a') as log: log.write('1')\n")
+        archive = snapshot([("test_once.py", fixture)])
+        first = developer(token, "python3", "tests", [], archive, execution_id=execution, issued=issued)
+        assert first["exitCode"] == 0 and first["executionId"] == execution and count.read_text() == "1", first
+        assert first["archiveSha256"] == hashlib.sha256(archive).hexdigest()
+        assert query(token, dict(mode="job", action="status", executionId=execution)) == first
+        replay = developer(token, "python3", "tests", [], archive, execution_id=execution, issued=issued)
+        assert replay == first and count.read_text() == "1", replay
+        mismatch = developer(token, "python3", "version", [], execution_id=execution, issued=issued)
+        assert mismatch["status"] == "rejected" and count.read_text() == "1"
+        stale = developer(token, "python3", "version", [], execution_id=str(uuid.uuid4()), issued=issued-400)
+        assert stale["status"] == "rejected"
+        # Request only named outputs; the originals stay in the app-side snapshot.
+        artifact_code = """import unittest, zipfile
+from pathlib import Path
+class Emit(unittest.TestCase):
+    def test_build(self):
+        Path('changed.txt').write_text('after\\n')
+        Path('generated.log').write_text('ok')
+        Path('bad.jar').write_text('plain text')
+        with zipfile.ZipFile('out.jar','w') as archive:
+            archive.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0')
+"""
+        outputs_id = str(uuid.uuid4())
+        outputs = ["changed.txt", "generated.log", "out.jar", "bad.jar"]
+        captured = developer(token, "python3", "tests", [], snapshot([("test_emit.py", artifact_code), ("changed.txt", "before\n")]),
+                             execution_id=outputs_id, issued=issued, outputs=outputs)
+        assert captured["exitCode"] == 0, captured
+        inspect = dict(mode="outputs", executionId=outputs_id)
+        listing = query(token, inspect)
+        assert listing["archiveSha256"] == captured["archiveSha256"]
+        files = {f["path"]: f for f in listing["files"]}
+        assert set(files) == {"changed.txt","generated.log","out.jar"} and listing["notes"], listing
+        assert files["changed.txt"]["expected_sha256"] == hashlib.sha256(b"before\n").hexdigest()
+        assert files["generated.log"]["expected_sha256"] == "absent"
+        diff = query(token, dict(inspect, path="changed.txt", view="diff", offset=0))
+        assert "-before" in diff["text"] and "+after" in diff["text"], diff
+        content = query(token, dict(inspect, path="out.jar", view="bytes", offset=0))
+        import base64
+        raw = base64.b64decode(content["data"])
+        assert len(raw) == files["out.jar"]["size"] and hashlib.sha256(raw).hexdigest() == files["out.jar"]["sha256"]
+        declined = developer(token, "python3", "tests", [], archive, execution_id=str(uuid.uuid4()), issued=issued,
+                             outputs=["../secret.txt"])
+        assert declined["status"] == "rejected"
+        with socket.create_connection(ADDRESS, timeout=6) as sock:
+            running_id = str(uuid.uuid4())
+            initial, nonces = developer_request(sock, token, "python3", "tests", [], snapshot([("test_wait.py", test_code)]),
+                                                execution_id=running_id, issued=int(time.time()))
+            assert initial is None
+            receipt_query = dict(mode="job", executionId=running_id)
+            active = query(token, dict(receipt_query, action="status"))
+            assert active["status"] == "running", active
+            query(token, dict(receipt_query, action="cancel"))
+            cancelled = read_signed(sock, token, *nonces)
+            assert cancelled["status"] == "cancelled", cancelled
+            assert query(token, dict(receipt_query, action="status")) == cancelled
+
         result, _ = ask(token, "printf Before; sleep 3; touch approved-run", timeout=1)
         assert result["status"] == "timeout" and result["output"].startswith("Before"), result
         assert not result["detached"], result
@@ -282,8 +354,18 @@ class CancellationTest(unittest.TestCase):
         assert not late.exists()
         assert not list((home / ".kent-bridge").glob("check-*"))
 
+        server.terminate()
+        server.wait(timeout=5)
+        output, errors = server.communicate()
+        assert not errors and token not in output
+        server = subprocess.Popen([sys.executable, "-u", "-B", "-c", start, tmp, shutil.which("bash")],
+                                  cwd=BASE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert "KENT BRIDGE" in server.stdout.readline().decode()
+        assert query(token, dict(mode="job", action="status", executionId=execution)) == first
+        assert query(token, inspect) == listing
+        assert count.read_text() == "1"
         print("PASS: Termux readiness while busy, duplicate startup, authentication, replay rejection, "
-              "cwd, argv policy, snapshot integrity, separate output, compilation, timeout, and cancellation")
+              "cwd, argv policy, snapshot integrity, separate output, compilation, timeout, cancellation, capabilities and durable execution receipts, helper restart, paged diff and verified artifact")
     finally:
         server.terminate()
         server.wait(timeout=5)

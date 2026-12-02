@@ -2,7 +2,6 @@ package ai.kent.code;
 
 import android.content.ContentResolver;
 import android.net.Uri;
-import android.provider.DocumentsContract;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -45,20 +44,8 @@ final class WorkspaceZipDestination {
                 archive.verifyCopy(saved);
             }
         } catch (IOException | RuntimeException failure) {
-            if (discard(resolver, target)) {
-                throw new IOException("Не удалось записать или проверить ZIP. Документ удалён.", failure);
-            }
-            throw new IOException("Не удалось записать или проверить ZIP. Хранилище не удалило "
-                    + "незавершённый документ. Его можно удалить в приложении «Файлы».", failure);
-        }
-    }
-
-    static boolean discard(ContentResolver resolver, Uri target) {
-        if (!ContentResolver.SCHEME_CONTENT.equals(target.getScheme())) return false;
-        try {
-            return DocumentsContract.deleteDocument(resolver, target);
-        } catch (IOException | RuntimeException failure) {
-            return false;
+            throw new IOException("Сохранение ZIP не подтверждено. Проверьте файл в выбранном хранилище: "
+                    + "записанный документ может оказаться неполным.", failure);
         }
     }
 }

@@ -44,12 +44,21 @@ public final class LocalTermuxBridge {
     private static final InetSocketAddress LOOPBACK = new InetSocketAddress("127.0.0.1", PORT);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final ScheduledThreadPoolExecutor WATCHDOG = watchdog();
-    private final SecureKeyStore secrets;
+    interface TokenSource { String token() throws Exception; }
+    private final TokenSource credentials;
+    private final InetSocketAddress endpoint;
 
-    public LocalTermuxBridge(SecureKeyStore secrets) { this.secrets = secrets; }
+    public LocalTermuxBridge(SecureKeyStore secrets) { this(LOOPBACK, secrets::bridgeToken); }
+
+    LocalTermuxBridge(InetSocketAddress endpoint, TokenSource credentials) {
+        if (endpoint.getAddress() == null || !endpoint.getAddress().isLoopbackAddress())
+            throw new IllegalArgumentException("Адрес моста должен быть loopback.");
+        this.endpoint = endpoint;
+        this.credentials = credentials;
+    }
 
     public boolean configured() {
-        try { return validToken(secrets.bridgeToken()); }
+        try { return validToken(credentials.token()); }
         catch (Exception ignored) { return false; }
     }
 
@@ -70,11 +79,11 @@ public final class LocalTermuxBridge {
         if (CommandResult.cancelled(cancelled)) return healthCancelled();
         String token;
         try {
-            token = secrets.bridgeToken();
+            token = credentials.token();
         } catch (Exception unavailable) {
             return new Health(Health.Status.UNCONFIGURED, "Не удалось прочитать токен моста из защищённого хранилища.");
         }
-        return probe(LOOPBACK, token, cancelled);
+        return probe(endpoint, token, cancelled);
     }
 
     static Health probe(InetSocketAddress endpoint, String token, BooleanSupplier cancelled) {
@@ -144,15 +153,33 @@ public final class LocalTermuxBridge {
         }
     }
 
+    JSONObject inspect(JSONObject request, BooleanSupplier cancelled) throws IOException {
+        try {
+            String token = credentials.token();
+            if (!validToken(token)) throw new IOException("Токен моста недоступен.");
+            try (Socket socket = new Socket()) {
+                socket.connect(endpoint, 3000);
+                Session session = authenticate(socket, token, cancelled);
+                session.request(request.toString().getBytes(StandardCharsets.UTF_8));
+                return new JSONObject(new String(session.readSigned(deadline(3), () -> checkCancelled(cancelled)),
+                        StandardCharsets.UTF_8));
+            }
+        } catch (Exception failure) {
+            throw new IOException("Не удалось получить подтверждённый ответ локального моста.", failure);
+        }
+    }
+
     CommandResult runAllowed(TerminalCommand command, String directory, int requestedSeconds,
-                             WorkspaceZipExporter.Archive snapshot, BooleanSupplier cancelled) throws IOException {
+                             WorkspaceZipExporter.Archive snapshot, String executionId, JSONArray outputs,
+                             BooleanSupplier cancelled) throws IOException {
         if (command.needsSnapshot && snapshot == null)
             return CommandResult.rejected("Этой проверке нужна временная копия проекта.");
         if (snapshot != null && snapshot.bytes > MAX_ARCHIVE_BYTES)
             return CommandResult.rejected("Снимок превышает 64 МиБ. Выберите меньшую папку для проверки.");
         int seconds = CommandResult.timeout(requestedSeconds);
         try {
-            JSONObject request = new JSONObject().put("mode", "developer")
+            JSONObject request = new JSONObject().put("mode", "developer_v2")
+                    .put("executionId", executionId).put("outputs", outputs).put("issuedAt", System.currentTimeMillis() / 1000L)
                     .put("program", command.program).put("check", command.check)
                     .put("inputs", new JSONArray(command.inputs)).put("argv", new JSONArray(command.argv))
                     .put("workDir", CommandResult.workDir(directory, false)).put("timeout", seconds);
@@ -167,13 +194,13 @@ public final class LocalTermuxBridge {
                                    WorkspaceZipExporter.Archive snapshot, int seconds,
                                    BooleanSupplier cancelled) throws IOException {
         String token;
-        try { token = secrets.bridgeToken(); }
+        try { token = credentials.token(); }
         catch (Exception e) { throw new IOException("Не удалось прочитать локальный токен", e); }
         if (!validToken(token)) return CommandResult.rejected("В настройках моста нужен токен из 48 символов.");
         if (CommandResult.cancelled(cancelled)) return cancelledResult(false);
         boolean dispatched = false;
         try (Socket socket = new Socket()) {
-            socket.connect(LOOPBACK, 3000);
+            socket.connect(endpoint, 3000);
             Session session = authenticate(socket, token, cancelled);
 
             byte[] payload = request.toString().getBytes(StandardCharsets.UTF_8);
@@ -185,7 +212,9 @@ public final class LocalTermuxBridge {
             if (snapshot != null) {
                 byte[] initial = session.readSigned(deadline(5), () -> checkCancelled(cancelled));
                 if (!"ready".equals(new JSONObject(new String(initial, StandardCharsets.UTF_8)).getString("status")))
-                    return developerResult(initial);
+                    return "rejected".equals(new JSONObject(new String(initial, StandardCharsets.UTF_8)).optString("status"))
+                            ? developerResult(initial)
+                            : CommandResult.stopped(CommandResult.Status.UNKNOWN, "Мост не запросил снимок. Сверьте результат по ID.", true);
                 dispatched = true;
                 upload(snapshot, session.out, socket, cancelled);
             }
@@ -202,7 +231,13 @@ public final class LocalTermuxBridge {
                 }
             } : () -> checkCancelled(cancelled);
             byte[] response = session.readSigned(responseDeadline, check);
-            return developer ? developerResult(response) : decode(response, adb);
+            if (!developer) return decode(response, adb);
+            JSONObject receipt = new JSONObject(new String(response, StandardCharsets.UTF_8));
+            if (!"rejected".equals(receipt.optString("status"))
+                    && (!request.getString("executionId").equals(receipt.optString("executionId"))
+                    || !request.optString("archiveSha256").equals(receipt.optString("archiveSha256"))))
+                return CommandResult.stopped(CommandResult.Status.UNKNOWN, "Ответ не соответствует ID проверки или снимку.", true);
+            return developerResult(response);
         } catch (BridgeCancelled ignored) {
             return cancelledResult(dispatched);
         } catch (BridgeAuthenticationFailed invalid) {

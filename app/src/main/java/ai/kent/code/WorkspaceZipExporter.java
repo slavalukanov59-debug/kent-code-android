@@ -45,7 +45,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
-/** Read-only access to project files and verified ZIP staging in the app's cache. */
+/** Anchored access to project files and verified ZIP staging in the app's cache. */
 public final class WorkspaceZipExporter {
     private static final int BUFFER_BYTES = 64 * 1024;
     private static final Set<OpenOption> READ_NOFOLLOW = new HashSet<>(Arrays.asList(
@@ -59,9 +59,11 @@ public final class WorkspaceZipExporter {
     private final Path root;
     private final Path currentDirectory;
     private final Path emptyPath;
+    private final Path stagingParent;
 
     public WorkspaceZipExporter(SafeWorkspace workspace) {
         anchor = workspace.exportAnchor();
+        stagingParent = workspace.stagingParent();
         workspaceLocation = workspace.exportLocation();
         root = anchor.resolve(workspaceLocation);
         currentDirectory = root.getFileSystem().getPath(".");
@@ -89,9 +91,16 @@ public final class WorkspaceZipExporter {
         public final long availableFileCount;
         public final long bytes;
         public final String sha256;
+        final List<String> previewFiles;
 
         Archive(File file, String suggestedName, long fileCount, long availableFileCount,
                 long bytes, String sha256) {
+            this(file, suggestedName, fileCount, availableFileCount, bytes, sha256, Collections.emptyList());
+        }
+
+        Archive(File file, String suggestedName, long fileCount, long availableFileCount,
+                long bytes, String sha256, List<String> previewFiles) {
+            this.previewFiles = Collections.unmodifiableList(new ArrayList<>(previewFiles));
             this.file = file;
             this.suggestedName = suggestedName;
             this.fileCount = fileCount;
@@ -196,6 +205,165 @@ public final class WorkspaceZipExporter {
         }
     }
 
+    String readText(String relativePath, int limit) throws IOException {
+        Path path = checkedFilePath(relativePath), name = path.getFileName();
+        Path absolute = root.resolve(path);
+        try (SecureDirectoryStream<Path> ws = openWorkspace();
+             SecureDirectoryStream<Path> dir = openDirectory(ws, parentOf(path))) {
+            BasicFileAttributes attrs = requireRegularFile(dir, name, absolute);
+            if (attrs.size() > limit) throw new IOException("Файл превышает предел чтения: " + limit + " байт");
+            byte[] data = new byte[(int) attrs.size()];
+            try (InputStream input = openFile(dir, name)) {
+                new java.io.DataInputStream(input).readFully(data);
+                if (input.read() != -1) throw workspaceChanged();
+            }
+            if (!sameRevision(attrs, requireRegularFile(dir, name, absolute))) throw workspaceChanged();
+            try {
+                String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
+                if (text.indexOf('\0') >= 0) throw new IOException("Файл содержит двоичные данные");
+                return text;
+            } catch (java.nio.charset.CharacterCodingException failure) {
+                throw new IOException("Доступны текстовые файлы UTF-8", failure);
+            }
+        }
+    }
+
+    /** Stage and rename relative to the same open parent descriptor as the final precondition check. */
+    boolean replaceText(String relativePath, String before, boolean compare, String after, int limit) throws IOException {
+        Path path = checkedFilePath(relativePath), name = path.getFileName(), absolute = root.resolve(path);
+        byte[] replacement = after == null ? null : after.getBytes(StandardCharsets.UTF_8);
+        if (after != null && (after.indexOf('\0') >= 0 || replacement.length > limit))
+            throw new IOException("Для записи требуется текст UTF-8 не более " + limit + " байт");
+        try (SecureDirectoryStream<Path> ws = openWorkspace();
+             SecureDirectoryStream<Path> dir = writableParent(ws, parentOf(path), after != null && (!compare || before == null))) {
+            BasicFileAttributes original = optionalRegular(dir, name, absolute);
+            if (compare && (original == null) != (before == null)) return false;
+            if (compare && original != null) {
+                byte[] expected = before.getBytes(StandardCharsets.UTF_8);
+                if (expected.length != original.size()) return false;
+                try (InputStream input = openFile(dir, name)) {
+                    byte[] buf = new byte[8192];
+                    int n, start = 0;
+                    while ((n = input.read(buf)) != -1) {
+                        checkInterrupted();
+                        if (n > expected.length - start) return false;
+                        for (int i = 0; i < n; i++) if (buf[i] != expected[start + i]) return false;
+                        start += n;
+                    }
+                    if (start != expected.length) return false;
+                }
+            }
+            if (replacement == null) {
+                if (original == null) throw new java.nio.file.NoSuchFileException(relativePath);
+                if (!sameRevision(original, requireRegularFile(dir, name, absolute))) return false;
+                dir.deleteFile(name);
+                return true;
+            }
+            Path staging = root.getFileSystem().getPath(".kent-" + java.util.UUID.randomUUID() + ".tmp");
+            boolean moved = false;
+            try {
+                try (SeekableByteChannel out = dir.newByteChannel(staging, CREATE_STAGE)) {
+                    ByteBuffer data = ByteBuffer.wrap(replacement);
+                    while (data.hasRemaining()) out.write(data);
+                    if (out instanceof java.nio.channels.FileChannel) ((java.nio.channels.FileChannel)out).force(true);
+                }
+                BasicFileAttributes current = optionalRegular(dir, name, absolute);
+                if (original == null ? current != null : current == null || !sameRevision(original, current)) return false;
+                dir.move(staging, dir, name);
+                moved = true;
+                return true;
+            } finally {
+                if (!moved) try { dir.deleteFile(staging); } catch (java.nio.file.NoSuchFileException absent) { /* create failed */ }
+            }
+        } catch (java.nio.file.NoSuchFileException missingParent) {
+            if (compare && before != null) return false;
+            throw missingParent;
+        }
+    }
+
+    private static BasicFileAttributes optionalRegular(SecureDirectoryStream<Path> dir, Path name, Path absolute)
+            throws IOException {
+        try { return requireRegularFile(dir, name, absolute); }
+        catch (java.nio.file.NoSuchFileException absent) { return null; }
+    }
+
+    private SecureDirectoryStream<Path> writableParent(SecureDirectoryStream<Path> ws, Path parent,
+                                                         boolean create) throws IOException {
+        if (!create) return openDirectory(ws, parent);
+        SecureDirectoryStream<Path> current = ws.newDirectoryStream(currentDirectory, LinkOption.NOFOLLOW_LINKS);
+        try {
+            for (Path component : parent) {
+                if (component.toString().isEmpty()) continue;
+                SecureDirectoryStream<Path> child;
+                try {
+                    child = current.newDirectoryStream(component, LinkOption.NOFOLLOW_LINKS);
+                } catch (java.nio.file.NoSuchFileException missing) {
+                    // NIO has no mkdirat. Move an empty, private directory relative to the open
+                    // parent rather than resolving a previously checked absolute workspace path.
+                    Path temp = Files.createTempDirectory(stagingParent, ".kent-parent-");
+                    try (DirectoryStream<Path> container = Files.newDirectoryStream(temp.getParent())) {
+                        if (!(container instanceof SecureDirectoryStream)) throw new IOException("Недоступен безопасный каталог подготовки");
+                        ((SecureDirectoryStream<Path>)container).move(temp.getFileName(), current, component);
+                    } finally {
+                        Files.deleteIfExists(temp);
+                    }
+                    child = current.newDirectoryStream(component, LinkOption.NOFOLLOW_LINKS);
+                }
+                current.close();
+                current = child;
+            }
+            return current;
+        } catch (IOException | RuntimeException failure) {
+            current.close();
+            throw failure;
+        }
+    }
+
+    record Metadata(String revision, long bytes, String sha256) {}
+
+    Metadata metadata(String relativePath, boolean digestContent) throws IOException {
+        Path path = checkedFilePath(relativePath), name = path.getFileName();
+        Path absolute = root.resolve(path);
+        try (SecureDirectoryStream<Path> workspace = openWorkspace();
+             SecureDirectoryStream<Path> directory = openDirectory(workspace, parentOf(path))) {
+            BasicFileAttributes attrs = requireRegularFile(directory, name, absolute);
+            String sha = "";
+            if (digestContent) {
+                MessageDigest digest = sha256Digest();
+                try (InputStream source = openFile(directory, name)) {
+                    byte[] buf = new byte[BUFFER_BYTES];
+                    int n;
+                    while ((n = source.read(buf)) >= 0) {
+                        checkInterrupted();
+                        digest.update(buf, 0, n);
+                    }
+                }
+                if (!sameRevision(attrs, requireRegularFile(directory, name, absolute))) throw workspaceChanged();
+                sha = toHex(digest.digest());
+            }
+            return new Metadata(attrs.fileKey() + ":" + attrs.lastModifiedTime() + ":" + attrs.size(), attrs.size(), sha);
+        }
+    }
+
+    void requireDisclosable(String relativePath, String revision, String... known) throws IOException {
+        Path path = checkedFilePath(relativePath), name = path.getFileName();
+        Path absolute = root.resolve(path);
+        List<SecretPattern> filters = new ArrayList<>();
+        byte[] buffer = new byte[BUFFER_BYTES];
+        try (SecureDirectoryStream<Path> workspace = openWorkspace();
+             SecureDirectoryStream<Path> directory = openDirectory(workspace, parentOf(path))) {
+            BasicFileAttributes attrs = requireRegularFile(directory, name, absolute);
+            String current = attrs.fileKey() + ":" + attrs.lastModifiedTime() + ":" + attrs.size();
+            if (!revision.equals(current)) throw workspaceChanged();
+            for (String value : known) if (value != null && !value.isEmpty()) filters.add(new SecretPattern(value));
+            if (transfer(workspace, new Source(path, absolute, attrs), buffer, filters, null) < 0)
+                throw new IOException("Файл содержит закрытые учётные данные");
+        } finally {
+            Arrays.fill(buffer, (byte) 0);
+            for (SecretPattern filter : filters) Arrays.fill(filter.bytes, (byte) 0);
+        }
+    }
+
     public SafeWorkspace.TextPage readTextPage(String relativePath, long offset, int maxChars) throws IOException {
         if (offset < 0 || maxChars < 1 || maxChars > 128 * 1024) throw new IOException("Недопустимые параметры страницы текста");
         Path path = checkedFilePath(relativePath);
@@ -273,7 +441,7 @@ public final class WorkspaceZipExporter {
             for (Source source : sources.values()) {
                 if (source.attributes.isDirectory()) {
                     included.put(source.zipName(), source);
-                } else if (secrets.isEmpty() || transfer(selected, source, buffer, secrets, null) >= 0) {
+                } else if (transfer(selected, source, buffer, secrets, null) >= 0) {
                     included.put(source.zipName(), source);
                     available++;
                 }
@@ -290,7 +458,15 @@ public final class WorkspaceZipExporter {
             long files = verifyZip(staged, included, buffer);
             if (files != available) throw new IOException("Количество файлов в ZIP не совпадает с папкой");
             ensureUnchanged(relative, selectedAttributes, sources, secrets);
-            Archive archive = new Archive(staged.toFile(), name, files, available, bytes, sha256);
+            List<String> names = new ArrayList<>();
+            for (Source source : included.values()) {
+                if (source.attributes.isRegularFile()) {
+                    String path = source.path.toString();
+                    names.add(path.length() > 160 ? path.substring(0, 159) + "…" : path);
+                    if (names.size() == 24) break;
+                }
+            }
+            Archive archive = new Archive(staged.toFile(), name, files, available, bytes, sha256, names);
             try (InputStream input = Files.newInputStream(staged, LinkOption.NOFOLLOW_LINKS)) {
                 archive.verifyCopy(input);
             }
@@ -479,6 +655,7 @@ public final class WorkspaceZipExporter {
         Path name = source.path.getFileName();
         int[] matched = new int[secrets.size()];
         long size = 0;
+        String overlap = "";
         try (SecureDirectoryStream<Path> directory = openDirectory(selected, parentOf(source.path))) {
             if (!sameRevision(source.attributes, requireRegularFile(directory, name, source.absolute))) {
                 throw workspaceChanged();
@@ -491,6 +668,9 @@ public final class WorkspaceZipExporter {
                         matched[i] = secrets.get(i).scan(buffer, read, matched[i]);
                         if (matched[i] < 0) return -1;
                     }
+                    String chunk = overlap + new String(buffer, 0, read, StandardCharsets.ISO_8859_1);
+                    if (SensitiveData.containsCredential(chunk)) return -1;
+                    overlap = chunk.substring(Math.max(0, chunk.length() - 512));
                     size += read;
                     if (size > source.attributes.size()) throw workspaceChanged();
                     if (output != null) output.write(buffer, 0, read);
@@ -580,6 +760,7 @@ public final class WorkspaceZipExporter {
     }
 
     private static boolean containsSecret(String name, List<SecretPattern> secrets) {
+        if (SensitiveData.containsCredential(name)) return true;
         if (secrets.isEmpty()) return false;
         byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
         for (SecretPattern secret : secrets) {

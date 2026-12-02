@@ -51,7 +51,7 @@ final class ToolDispatcher {
     }
 
     void addTools(JSONArray output) throws JSONException {
-        GitHubAgentTools.addSchemas(output);
+        github.addAllowedSchemas(output);
         ProjectTools.addTools(output);
         TerminalTools.addTools(output);
     }
@@ -85,7 +85,7 @@ final class ToolDispatcher {
         try {
             boolean localProject = run && "project".equals(args.optString("source", "project"));
             SafeWorkspace workspace = localProject && !projectId.isEmpty() ? projects.projectWorkspace(projectId) : null;
-            response = terminal.execute(name, args, workspace, events, missionId);
+            response = terminal.execute(name, args, workspace, events, missionId, projectId);
         } catch (Exception e) {
             String detail = e instanceof IOException ? redact(e.getMessage(), apiKey)
                     : "Не удалось выполнить запрос Termux.";

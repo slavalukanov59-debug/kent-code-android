@@ -53,15 +53,13 @@ import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Native Android screens for the chat, missions and workspace tools. */
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements AgentRuntime.Screen {
     static final int BG = 0xFF0B0B0E;
     static final int PANEL = 0xFF17171D;
     static final int PANEL_2 = 0xFF25252E;
@@ -94,11 +92,14 @@ public final class MainActivity extends Activity {
     private AlertDialog workspaceExportDialog;
     private boolean resumed;
     private SecureKeyStore secrets;
+    private ConnectionPanel connectionPanel;
     private ProjectService projects;
     private DiagnosticsStore diagnostics;
     private TerminalTools terminal;
-    private volatile KentAgent activeAgent;
-    private volatile String stopStatus = MissionStore.PAUSED;
+    private AgentRuntime runtime;
+    private Dialog runtimeApprovalDialog;
+    private String runtimeApprovalId = "";
+    private boolean runtimeWasBusy;
     private volatile boolean foreground;
     private GitHubPanel githubPanel;
     private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -129,6 +130,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_MEMORY_EXPORT = 744;
     private static final int REQ_WORKSPACE_EXPORT = 745;
     private static final int REQ_PROJECTS = 746;
+    private static final int REQ_TERMUX_HELPER = 747;
     private TextView creditLabel;
     private String creditText = CreditBalance.UNKNOWN_LABEL;
     private int creditGeneration;
@@ -140,9 +142,19 @@ public final class MainActivity extends Activity {
     private String lastBridgeResult = "Проверки ещё не запускались.";
     private LinearLayout app;
     private LinearLayout mainArea;
+    private View appHeader;
+    private View appNavigation;
+    private boolean chatTyping;
+
     private TextView providerLabel;
     private final Button[] navButtons = new Button[NAV_TABS.length];
     private ChatTimeline timeline;
+    private WorkspaceEditor fileEditor;
+    private int historyGeneration;
+    private TextView streamPreview;
+    private String streamText = "";
+    private String draftScope = "";
+    private int draftEnd;
     private ChatTimeline.Anchor chatAnchor = ChatTimeline.Anchor.latest();
     private final Set<String> expandedChat = new HashSet<>();
     private final Set<String> expandedMissions = new HashSet<>();
@@ -180,6 +192,7 @@ public final class MainActivity extends Activity {
             journal = data.chat;
             tokenMeter = data.tokens;
             missionStore = data.missions;
+            runtime = data.runtime;
             projects = data.projects;
             diagnostics = data.diagnostics;
             terminal = data.terminal;
@@ -201,9 +214,7 @@ public final class MainActivity extends Activity {
         if (workspaceExport == null) {
             workspaceExport = new WorkspaceExportSession(getApplicationContext(), workspaceZipExporter, secrets, state);
         }
-        for (ChatJournal.Record record : journal.recent(RECENT_CHAT_LIMIT)) {
-            messages.add(new ChatTimeline.Message(record.id, record.title, chatDisplay(record.text)));
-        }
+
         if (state != null) {
             pendingMissionExportId = state.getString("missionExport", "");
             lastBridgeResult = state.getString("bridgeResult", lastBridgeResult);
@@ -212,14 +223,20 @@ public final class MainActivity extends Activity {
             workspaceOffset = state.getInt("workspace_offset");
             termuxScrollY = state.getInt("termux_scroll");
         }
+        fileEditor = new WorkspaceEditor(this, workspace, workspaceBrowserExecutor, this::draw);
         restoreChatUiState(state);
         draw();
         workspaceExport.listen(this::onWorkspaceExportChanged);
+        fileEditor.restore();
     }
 
     @Override protected void onStart() {
         super.onStart();
         foreground = true;
+        if (runtime != null) {
+            reloadMissionChat();
+            runtime.attach(this);
+        }
         if (headless != null) headless.setAppVisible(true);
         if (missionStore != null) {
             if (tab == 4) draw();
@@ -230,7 +247,8 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         foreground = false;
         if (headless != null) headless.setAppVisible(false);
-        if (activeAgent != null && !stopRequested.get()) requestStop(MissionStore.PAUSED);
+        if (runtime != null) runtime.detach(this);
+        dismissRuntimeApproval();
         super.onStop();
     }
 
@@ -259,6 +277,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        rememberChat();
+        if (fileEditor != null) fileEditor.persist();
         super.onPause();
     }
 
@@ -357,16 +377,18 @@ public final class MainActivity extends Activity {
             if (input != null) input.hideSoftInputFromWindow(composer.getWindowToken(), 0);
         }
         if (app == null) createShell();
+        updateChrome();
         mainArea.removeAllViews();
         composer = null;
         timeline = null;
+        streamPreview = null;
         runStatus = null;
         sessionUsage = null;
         chatPause = null;
         creditLabel = null;
         missionScroll = null;
         actionScroll = null;
-        providerLabel.setText(secrets.provider().equals("openrouter") ? "OpenRouter" : "AI Flex");
+        providerLabel.setText(secrets.profile(secrets.provider()).name);
         for (int i = 0; i < NAV_TABS.length; i++) {
             Button item = navButtons[i];
             boolean selected = NAV_TABS[i] == tab;
@@ -408,6 +430,8 @@ public final class MainActivity extends Activity {
                         || view.getPaddingRight() != bars.right || view.getPaddingBottom() != bottom) {
                     view.setPadding(bars.left, bars.top, bars.right, bottom);
                 }
+                chatTyping = windowInsets.isVisible(WindowInsets.Type.ime());
+                updateChrome();
                 return WindowInsets.CONSUMED;
             });
         }
@@ -422,12 +446,17 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams markSpace = new LinearLayout.LayoutParams(dp(7), dp(7));
         markSpace.rightMargin = dp(8);
         head.addView(mark, markSpace);
-        TextView title = text("KENT CODE 0.9", 16, WHITE, true);
+        TextView title = text("KENT CODE", 16, WHITE, true);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         head.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         providerLabel = text("", 12, MUTED, false);
+        providerLabel.setMaxLines(1);
+        providerLabel.setMaxWidth(dp(160));
+        providerLabel.setEllipsize(TextUtils.TruncateAt.END);
+        providerLabel.setOnClickListener(v -> { tab = 3; draw(); });
         head.addView(providerLabel);
+        appHeader = head;
         app.addView(head);
 
         android.widget.HorizontalScrollView navScroll = new android.widget.HorizontalScrollView(this);
@@ -456,6 +485,7 @@ public final class MainActivity extends Activity {
             });
         }
         navScroll.addView(nav);
+        appNavigation = navScroll;
         app.addView(navScroll);
         mainArea = vertical();
         LinearLayout.LayoutParams area = new LinearLayout.LayoutParams(
@@ -463,11 +493,36 @@ public final class MainActivity extends Activity {
         app.addView(mainArea, area);
     }
 
+    private void updateChrome() {
+        int visibility = tab == 0 && chatTyping ? View.GONE : View.VISIBLE;
+        if (appHeader != null && appHeader.getVisibility() != visibility) appHeader.setVisibility(visibility);
+        if (appNavigation != null && appNavigation.getVisibility() != visibility) appNavigation.setVisibility(visibility);
+    }
+
+    @Override public void onBackPressed() {
+        if (tab == 2 && actionPanel == 1 && !workspaceDirectory.isEmpty()) {
+            openWorkspaceDirectory(parentDirectory(workspaceDirectory));
+        } else if (tab != 0) {
+            tab = 0;
+            draw();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
     private void rememberChat() {
         if (timeline != null) chatAnchor = timeline.anchor();
         if (composer != null) {
             chatDraft = composer.getText().toString();
             draftCursor = Math.max(0, composer.getSelectionStart());
+            draftEnd = Math.max(0, composer.getSelectionEnd());
+            if (!draftScope.isEmpty()) {
+                android.content.SharedPreferences.Editor edit = getSharedPreferences("kent_chat_drafts", MODE_PRIVATE).edit();
+                if (chatDraft.isEmpty()) edit.remove(draftScope).remove(draftScope + ".a").remove(draftScope + ".b");
+                else edit.putString(draftScope, chatDraft).putInt(draftScope + ".a", draftCursor)
+                        .putInt(draftScope + ".b", draftEnd);
+                edit.apply();
+            }
         }
     }
 
@@ -504,7 +559,27 @@ public final class MainActivity extends Activity {
         actionScrollY = state.getInt("action_scroll");
     }
 
+    private void selectDraft() {
+        MissionStore.Mission selected = missionStore.selected();
+        String scope = selected == null ? "new/" + secrets.developerProject() : selected.id;
+        if (scope.equals(draftScope)) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("kent_chat_drafts", MODE_PRIVATE);
+        chatDraft = prefs.getString(scope, "");
+        draftCursor = prefs.getInt(scope + ".a", chatDraft.length());
+        draftEnd = prefs.getInt(scope + ".b", draftCursor);
+        draftScope = scope;
+    }
+
+    void showStreamText(String partial) {
+        streamText = partial.length() > 900 ? "…" + partial.substring(partial.length() - 899) : partial;
+        if (streamPreview != null) {
+            streamPreview.setText(streamText);
+            streamPreview.setVisibility(streamText.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
     private void drawChat() {
+        selectDraft();
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
         statusRow.setPadding(dp(12), dp(5), dp(10), dp(4));
@@ -525,12 +600,7 @@ public final class MainActivity extends Activity {
         sessionUsage = text("", 11, MUTED, false);
         sessionUsage.setSingleLine();
         sessionUsage.setEllipsize(TextUtils.TruncateAt.END);
-        sessionUsage.setOnClickListener(view -> {
-            TokenMeter.Snapshot usage = tokenMeter.snapshot();
-            new AlertDialog.Builder(this).setTitle("Расходы последнего запуска")
-                    .setMessage(sessionUsageText(usage, "\n"))
-                    .setPositiveButton("Закрыть", null).show();
-        });
+        sessionUsage.setOnClickListener(view -> showSpendDetails());
         status.addView(sessionUsage);
         renderSessionUsage(tokenMeter.snapshot());
         chatPause = button("Пауза", false);
@@ -559,11 +629,9 @@ public final class MainActivity extends Activity {
         LinearLayout development = new LinearLayout(this);
         development.setPadding(dp(10), 0, dp(10), dp(4));
         boolean developer = secrets.developerMode();
-        addControl(development, developer ? "DEVELOPER MODE" : "Режим разработчика", developer, () -> {
-            if (taskRunning()) { toast("Сначала приостановите текущую задачу."); return; }
-            secrets.developerMode(!secrets.developerMode());
-            draw();
-        });
+        ProjectPermissions permissions = new ProjectPermissions(this);
+        addControl(development, WorkPolicy.label(permissions.mode(secrets, developer)), developer,
+                () -> selectWorkMode(permissions));
         String selectedProject = secrets.developerProject();
         addControl(development, developer && !selectedProject.isEmpty() ? selectedProject : "Проекты",
                 false, this::openProjects);
@@ -580,7 +648,21 @@ public final class MainActivity extends Activity {
         timeline = new ChatTimeline(this, expandedChat);
         mainArea.addView(timeline, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        TextView empty = text("Чтобы начать, выберите подключение и модель. Для работы с файлами откройте проект.", 15, MUTED, false);
+        empty.setPadding(dp(20), dp(12), dp(20), dp(12));
+        empty.setGravity(Gravity.CENTER);
+        empty.setOnClickListener(v -> { tab = 3; draw(); });
+        mainArea.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1));
+        timeline.setEmptyView(empty);
         redrawFeed();
+
+        streamPreview = text("", 13, WHITE, false);
+        streamPreview.setPadding(dp(12), dp(3), dp(12), dp(3));
+        streamPreview.setGravity(Gravity.BOTTOM);
+        streamPreview.setMaxLines(3);
+        streamPreview.setContentDescription("Незавершённый ответ модели");
+        mainArea.addView(streamPreview);
+        showStreamText(streamText);
 
         LinearLayout sendRow = new LinearLayout(this);
         sendRow.setGravity(Gravity.BOTTOM);
@@ -595,7 +677,8 @@ public final class MainActivity extends Activity {
         composer.setMaxLines(4);
         composer.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         composer.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        composer.setSelection(Math.min(draftCursor, composer.length()));
+        composer.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(120_000) });
+        composer.setSelection(Math.min(draftCursor, composer.length()), Math.min(draftEnd, composer.length()));
         composer.setPadding(dp(11), dp(9), dp(11), dp(9));
         LinearLayout.LayoutParams entry = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1);
@@ -610,6 +693,25 @@ public final class MainActivity extends Activity {
         mainArea.addView(sendRow);
     }
 
+    private void selectWorkMode(ProjectPermissions permissions) {
+        if (taskRunning()) { toast("Сначала приостановите задачу."); return; }
+        String[] modes = {WorkPolicy.EXPLAIN, WorkPolicy.PROJECT, WorkPolicy.EXTENDED};
+        String[] labels = {"Объяснение · чат и чтение",
+                "Работа с проектом · локальные правки и проверки снимка",
+                "Расширенная работа · проект, Termux и GitHub"};
+        new AlertDialog.Builder(this).setTitle("Права новых задач").setItems(labels, (dialog, index) -> {
+            permissions.mode(modes[index]);
+            secrets.developerMode(index != 0);
+            draw();
+        }).setNegativeButton("Закрыть", null)
+                .setNeutralButton("Отозвать проверки", (dialog, which) -> {
+                    String project = secrets.developerProject();
+                    if (project.isEmpty()) { toast("Выберите проект."); return; }
+                    permissions.revokeChecks(project);
+                    toast("Разрешения на повтор проверок в проекте отозваны.");
+                }).show();
+    }
+
     private void updateChatRunningState() {
         if (runStatus == null) return;
         MissionStore.Mission active = missionStore.active();
@@ -621,20 +723,55 @@ public final class MainActivity extends Activity {
             state = "Выполняется команда Termux";
             color = GOLD;
         }
-        if (running && stopRequested.get()) {
+        if ((running && stopRequested.get()) || (runtime != null && runtime.stopping())) {
             state = "Запрошена остановка";
             color = GOLD;
         }
         runStatus.setText(state);
         runStatus.setTextColor(color);
-        chatPause.setEnabled(running && !stopRequested.get());
+        if (active != null && MissionStore.APPROVAL.equals(active.runtimeState)) runStatus.setText(active.runtimeState);
+        chatPause.setEnabled((running && !stopRequested.get()) || (runtime != null && runtime.busy() && !runtime.stopping()));
         chatPause.setAlpha(chatPause.isEnabled() ? 1f : 0.52f);
     }
 
     private void renderSessionUsage(TokenMeter.Snapshot usage) {
         if (sessionUsage == null) return;
-        sessionUsage.setVisibility(usage.calls > 0 ? View.VISIBLE : View.GONE);
-        sessionUsage.setText(sessionUsageText(usage, " · "));
+        MissionStore.Mission active = missionStore.active();
+        MissionStore.Mission shown = active == null ? missionStore.selected() : active;
+        String total;
+        try { total = shown == null ? "нет задач" : BudgetController.taskUsage(secrets,shown.id).label(); }
+        catch (RuntimeException invalid) { total = "журнал недоступен"; }
+        sessionUsage.setText("Использовано за задачу: " + total);
+    }
+
+    private void showSpendDetails() {
+        TokenMeter.Snapshot usage = tokenMeter.snapshot();
+        String details = sessionUsageText(usage, "\n");
+        new AlertDialog.Builder(this).setTitle("Расходы")
+                .setMessage(sessionUsage.getText() + "\n\nПоследний запуск\n" +
+                        (details.isEmpty() ? "Нет данных" : details))
+                .setNeutralButton("За период", (d,w) -> {
+                    String[] periods = {"7 дней", "30 дней", "90 дней"};
+                    new AlertDialog.Builder(this).setTitle("Расходы выбранного подключения")
+                            .setItems(periods,(dialog,i) -> {
+                                int days = new int[] {7,30,90}[i];
+                                String id = secrets.provider();
+                                creditExecutor.submit(() -> {
+                                    String value;
+                                    try {
+                                        value = BudgetController.periodUsage(secrets,id,System.currentTimeMillis() -
+                                                java.util.concurrent.TimeUnit.DAYS.toMillis(days)).label();
+                                    } catch(RuntimeException e) {value = "журнал недоступен";}
+                                    String result = value;
+                                    runOnUiThread(() -> {
+                                        if (!isDestroyed() && !isFinishing()) new AlertDialog.Builder(this)
+                                                .setTitle(secrets.profile(id).name + " · " + periods[i])
+                                                .setMessage("По локальным записям: " + result)
+                                                .setPositiveButton("Закрыть",null).show();
+                                    });
+                                });
+                            }).show();
+                }).setPositiveButton("Закрыть",null).show();
     }
 
     private static String sessionUsageText(TokenMeter.Snapshot usage, String separator) {
@@ -672,7 +809,9 @@ public final class MainActivity extends Activity {
     }
 
     private void openCreditSite() {
-        String url = secrets.provider().equals("openrouter") ?
+        String kind = secrets.profile(secrets.provider()).kind;
+        if (!kind.equals("openrouter") && !kind.equals("ai_flex")) { toast("Для подключения нет кабинета баланса."); return; }
+        String url = kind.equals("openrouter") ?
                 "https://openrouter.ai/activity" : "https://ai-flex.online/";
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
@@ -699,7 +838,7 @@ public final class MainActivity extends Activity {
         creditExecutor.submit(() -> {
             CreditBalance.Result result;
             try {
-                result = CreditBalance.query(provider, secrets.loadProviderKey(provider));
+                result = CreditBalance.query(secrets.profile(provider).kind, secrets.loadProviderKey(provider));
             } catch (Exception e) {
                 result = new CreditBalance.Result(CreditBalance.UNKNOWN_LABEL, false,
                         "Не удалось получить данные аккаунта.");
@@ -709,7 +848,7 @@ public final class MainActivity extends Activity {
                 if (isDestroyed() || generation != creditGeneration || !provider.equals(secrets.provider())) return;
                 creditLoading = false;
                 creditText = received.label;
-                creditDetail = received.details;
+                creditDetail = received.details + "\nПроверено " + java.text.DateFormat.getDateTimeInstance().format(new java.util.Date());
                 if (tab == 0 && creditLabel != null) creditLabel.setText(creditText);
             });
         });
@@ -718,14 +857,41 @@ public final class MainActivity extends Activity {
     private void addMessage(String who, String message) {
         ChatJournal.Record saved = null;
         if (journal != null) {
-            try { saved = journal.append(who, message); }
+            MissionStore.Mission active = missionStore.active();
+            try { saved = journal.append(active == null ? "" : active.id, who, message); }
             catch (IOException e) { android.util.Log.w("KENT", "Журнал недоступен", e); }
         }
         if (saved == null) renderChatMessage(new ChatTimeline.Message(who, chatDisplay(message)));
         else renderPersistedMessage(saved);
     }
 
+    void reloadMissionChat() {
+        int generation = ++historyGeneration;
+        final Set<String> initial = new HashSet<>();
+        for (ChatTimeline.Message message : messages) initial.add(message.id);
+        workspaceBrowserExecutor.execute(() -> {
+            List<ChatJournal.Record> page = journal.recent(RECENT_CHAT_LIMIT);
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != historyGeneration) return;
+                if (timeline != null) chatAnchor = timeline.anchor();
+                List<ChatTimeline.Message> fresh = new ArrayList<>();
+                Set<String> seen = new HashSet<>();
+                for (ChatJournal.Record record : page) {
+                    seen.add(record.id);
+                    fresh.add(new ChatTimeline.Message(record.id, record.title, chatDisplay(record.text)));
+                }
+                for (ChatTimeline.Message message : messages) {
+                    if (!initial.contains(message.id) && seen.add(message.id)) fresh.add(message);
+                }
+                messages.clear();
+                messages.addAll(fresh.subList(Math.max(0, fresh.size() - RECENT_CHAT_LIMIT), fresh.size()));
+                redrawFeed();
+            });
+        });
+    }
+
     private void renderPersistedMessage(ChatJournal.Record record) {
+        for (ChatTimeline.Message row : messages) if (row.id.equals(record.id)) return;
         renderChatMessage(new ChatTimeline.Message(record.id, record.title, chatDisplay(record.text)));
     }
 
@@ -772,35 +938,54 @@ public final class MainActivity extends Activity {
     }
 
     private boolean taskRunning() {
-        return running || missionStore.hasActive();
+        return running || (runtime != null && runtime.busy()) || missionStore.hasActive();
     }
 
-    private String activeKey() throws Exception {
-        String key = secrets.loadActiveKey();
-        SecureKeyStore.validateApiKey(key);
+    private MissionStore.Mission newRoutedMission(String goal, String workspace, boolean developer, boolean start) {
+        String id = secrets.provider();
+        ModelRouting.Choice choice = ModelRouting.choose(secrets, id, goal, developer || !workspace.isEmpty());
+        return missionStore.addRouted(goal, id, choice, workspace, developer, workspace.isEmpty() ? secrets.developerProject() : "", start);
+    }
+
+    private String profileKey(String id) throws Exception {
+        String key = secrets.loadProviderKey(id);
+        if (!key.isEmpty() || !secrets.profile(id).keyOptional()) SecureKeyStore.validateApiKey(key);
         return key;
     }
 
     private String cleanPrompt(String value) {
         String safe = SensitiveData.redact(value.trim());
-        try { safe = SensitiveData.redact(safe, secrets.loadProviderKey("ai_flex")); }
-        catch (Exception ignored) { }
-        try { safe = SensitiveData.redact(safe, secrets.loadProviderKey("openrouter")); }
-        catch (Exception ignored) { }
-        try { safe = SensitiveData.redact(safe, secrets.bridgeToken()); }
-        catch (Exception ignored) { }
-        try { safe = SensitiveData.redact(safe, secrets.loadGitHubToken()); }
-        catch (Exception ignored) { }
+        try {
+            for (String secret : secrets.exportSecrets()) safe = SensitiveData.redact(safe,secret);
+        } catch (IllegalStateException unavailable) {
+            runOnUiThread(() -> toast("Не удалось прочитать защищённые настройки для удаления секретов из текста."));
+            return "";
+        }
         return safe;
     }
 
     private void submit() {
-        if (taskRunning()) { toast("Предыдущая задача ещё выполняется"); return; }
         String prompt = cleanPrompt(composer.getText().toString());
         if (prompt.isEmpty()) return;
+        if (taskRunning()) {
+            MissionStore.Mission active = missionStore.active();
+            if (active == null) { toast("Дождитесь завершения текущей операции."); return; }
+            if ("пауза".equalsIgnoreCase(prompt) || "стоп".equalsIgnoreCase(prompt)) {
+                runtime.stop("стоп".equalsIgnoreCase(prompt) ? MissionStore.CANCELLED : MissionStore.PAUSED, active.runId);
+                composer.setText("");
+                return;
+            }
+            try {
+                missionStore.clarify(active.id, prompt);
+                composer.setText("");
+                addMessage("ТЫ · УТОЧНЕНИЕ " + active.shortId(), prompt);
+                toast("Уточнение сохранено. Агент получит его перед следующим шагом.");
+            } catch (RuntimeException failure) { toast(failure.getMessage()); }
+            return;
+        }
         final String key;
         try {
-            key = activeKey();
+            key = profileKey(secrets.provider());
         } catch (Exception e) {
             toast("Сохраните API-ключ выбранного провайдера в настройках.");
             tab = 3;
@@ -809,8 +994,7 @@ public final class MainActivity extends Activity {
         }
         try {
             boolean developer = secrets.developerMode();
-            MissionStore.Mission mission = missionStore.begin(prompt, secrets.provider(), secrets.model(), "",
-                    developer, developer ? secrets.developerProject() : "");
+            MissionStore.Mission mission = newRoutedMission(prompt, "", developer, true);
             composer.setText("");
             addMessage("ТЫ", prompt);
             launchMission(mission, prompt, key);
@@ -819,238 +1003,147 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private KentAgent.Events agentEvents() {
-        return new KentAgent.Events() {
-            @Override public void log(String title, String message) {
-                try {
-                    ChatJournal.Record record = journal.append(title, SensitiveData.redact(message));
-                    runOnUiThread(() -> {
-                        if (!isDestroyed()) renderPersistedMessage(record);
-                    });
-                } catch (IOException e) {
-                    runOnUiThread(() -> {
-                        if (!isDestroyed()) toast("Не удалось сохранить сообщение в журнале.");
-                    });
-                }
-            }
+    @Override public void runtimeMessage(ChatJournal.Record record) {
+        if (foreground && !isDestroyed()) renderPersistedMessage(record);
+    }
 
-            @Override public boolean approve(String title, String detail) {
-                return foreground && !stopRequested.get() && requestApproval(title, detail);
-            }
+    @Override public void runtimeStream(String partial) {
+        if (foreground && !isDestroyed()) showStreamText(partial);
+    }
 
-            @Override public boolean offerProjectExport(WorkspaceZipExporter.Archive prepared) {
-                CountDownLatch completed = new CountDownLatch(1);
-                final class Offer {
-                    boolean closed;
-                    boolean accepted;
-                }
-                Offer offer = new Offer();
-                runOnUiThread(() -> {
-                    synchronized (offer) {
-                        if (!offer.closed && foreground && !isDestroyed() && !stopRequested.get()) {
-                            offer.accepted = workspaceExport.offer(prepared);
-                        }
-                        offer.closed = true;
-                    }
-                    completed.countDown();
-                });
-                try {
-                    completed.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                synchronized (offer) {
-                    offer.closed = true;
-                    return offer.accepted;
-                }
-            }
+    @Override public boolean runtimeExport(WorkspaceZipExporter.Archive archive) {
+        return foreground && !isDestroyed() && workspaceExport.offer(archive);
+    }
 
-            @Override public boolean cancelled() { return stopRequested.get(); }
-            @Override public String stopStatus() { return stopStatus; }
-
-            @Override public void usage(TokenMeter.Snapshot snapshot) {
-                runOnUiThread(() -> {
-                    if (!isDestroyed() && tab == 0) renderSessionUsage(snapshot);
-                });
-            }
-
-            @Override public void missionChanged() {
-                runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    if (tab == 0) updateChatRunningState();
-                    if (missionRefreshQueued || (tab != 4 && tab != 2)) return;
-                    missionRefreshQueued = true;
-                    mainHandler.postDelayed(() -> {
-                        missionRefreshQueued = false;
-                        refreshMissions.run();
-                    }, 350L);
-                });
-            }
-        };
+    @Override public void runtimeChanged() {
+        if (!foreground || isDestroyed() || runtime == null) return;
+        boolean busy = runtime.busy();
+        if (runtimeWasBusy && !busy) requestCredits(true);
+        runtimeWasBusy = busy;
+        AgentRuntime.Approval approval = runtime.approval();
+        if (approval == null) dismissRuntimeApproval();
+        else if (!approval.id().equals(runtimeApprovalId)) showRuntimeApproval(approval);
+        if (tab == 0) {
+            updateChatRunningState();
+            renderSessionUsage(tokenMeter.snapshot());
+        }
+        if (missionRefreshQueued || (tab != 4 && tab != 2)) return;
+        missionRefreshQueued = true;
+        mainHandler.postDelayed(() -> {
+            missionRefreshQueued = false;
+            refreshMissions.run();
+        }, 250L);
     }
 
     private void launchMission(MissionStore.Mission mission, String prompt, String key) {
-        SafeWorkspace selected;
-        try {
-            selected = missionWorkspace(mission);
-        } catch (IOException e) {
-            missionStore.noteError("Рабочая копия", e.getMessage());
-            missionStore.finish(MissionStore.ERROR);
-            toast(e.getMessage());
-            return;
-        }
-        KentAgent.Events events = agentEvents();
-        ToolDispatcher tools = mission.developerMode
-                ? new ToolDispatcher(projects, terminal, missionStore, events, mission.id,
-                        () -> new GitHubClient(secrets.loadGitHubToken()), new File(getCacheDir(), "workspace-zip"),
-                        secrets::exportSecrets) : null;
-        KentAgent agent = new KentAgent(selected, tokenMeter, missionStore, events, tools);
-        boolean autoWrite = !mission.developerMode && mission.workspaceId.isEmpty()
-                && mission.attempts == 1 && secrets.autopilotEnabled();
-        activeAgent = agent;
-        running = true;
-        stopStatus = MissionStore.PAUSED;
-        stopRequested.set(false);
+        runtime.enqueue(mission, prompt, key);
         updateChatRunningState();
-        executor.submit(() -> {
-            try { agent.task(mission, prompt, autoWrite, key); }
-            finally {
-                MissionStore.Mission completed = mission.developerMode ? missionStore.find(mission.id) : null;
-                runOnUiThread(() -> {
-                    running = false;
-                    activeAgent = null;
-                    if (isDestroyed()) return;
-                    if (completed != null && !mission.projectId.equals(completed.projectId)) {
-                        secrets.developerProject(completed.projectId);
-                        if (tab == 0) draw();
-                    }
-                    updateChatRunningState();
-                    if (foreground) requestCredits(true);
-                    refreshMissions.run();
-                });
-            }
-        });
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+            if (!prefs.getBoolean("asked_task_notifications", false)) {
+                prefs.edit().putBoolean("asked_task_notifications", true).apply();
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 747);
+            } else toast("Уведомления отключены. Приостановить задачу можно в KENT.");
+        }
     }
 
     private void requestStop(String status) {
-        stopStatus = status;
-        stopRequested.set(true);
-        KentAgent agent = activeAgent;
-        if (agent != null) {
-            Thread disconnect = new Thread(agent::disconnectRequest, "kent-request-cancel");
-            disconnect.setDaemon(true);
-            disconnect.start();
-        }
+        MissionStore.Mission mission = missionStore.active();
+        if (mission != null && runtime != null) runtime.stop(status, mission.runId);
+        else stopRequested.set(true);
         updateChatRunningState();
     }
 
-    /**
-     * Full-screen approval sheet: long command previews scroll independently
-     * and the DENY / ALLOW buttons are always pinned at the bottom.
-     * Nothing can run unless the user explicitly taps ALLOW.
-     */
-    private boolean requestApproval(String title, String detail) {
-        if (!foreground || isFinishing() || stopRequested.get()) return false;
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicBoolean approved = new AtomicBoolean(false);
-        final Dialog[] active = new Dialog[1];
+    private void dismissRuntimeApproval() {
+        runtimeApprovalId = "";
+        if (runtimeApprovalDialog != null) {
+            runtimeApprovalDialog.dismiss();
+            runtimeApprovalDialog = null;
+        }
+    }
 
-        runOnUiThread(() -> {
-            if (!foreground || isFinishing() || isDestroyed() || stopRequested.get()) {
-                latch.countDown();
-                return;
-            }
-            // The content fills the screen, including on very small displays.
-            // Only the preview scrolls; the bottom action bar never scrolls.
-            LinearLayout sheet = vertical();
-            sheet.setBackgroundColor(BG);
-            final int inset = dp(18);
-            sheet.setPadding(inset, inset, inset, inset);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                sheet.setOnApplyWindowInsetsListener((view, windowInsets) -> {
-                    Insets bars = windowInsets.getInsets(
-                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    view.setPadding(inset + bars.left, inset + bars.top,
-                            inset + bars.right, inset + bars.bottom);
-                    return windowInsets;
-                });
-            }
-
-            TextView heading = text("⚠ ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЯ", 18, WHITE, true);
-            padded(sheet, heading, 0);
-            padded(sheet, text(title, 15, BLUE, true), 10);
-            padded(sheet, text("Проверьте действие и его параметры. Разрешение действует один раз.",
-                    12, MUTED, false), 10);
-
-            ScrollView scroll = new ScrollView(this);
-            scroll.setFillViewport(false);
-            scroll.setBackground(shape(PANEL, 3));
-            TextView preview = text(detail, 12, WHITE, false);
-            preview.setTextIsSelectable(true);
-            preview.setPadding(dp(12), dp(14), dp(12), dp(14));
-            scroll.addView(preview);
-            LinearLayout.LayoutParams content = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
-            content.topMargin = dp(14);
-            sheet.addView(scroll, content);
-
-            LinearLayout actions = new LinearLayout(this);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            Button deny = button("ОТКЛОНИТЬ", false);
-            Button allow = button("РАЗРЕШИТЬ", true);
-            LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, dp(58), 1);
-            LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, dp(58), 1);
-            right.leftMargin = dp(10);
-            actions.addView(deny, left);
-            actions.addView(allow, right);
-            LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            actionParams.topMargin = dp(12);
-            sheet.addView(actions, actionParams);
-
-            Dialog dialog = new Dialog(this);
-            active[0] = dialog;
-            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-            dialog.setContentView(sheet);
-            dialog.setCancelable(true);
-            dialog.setCanceledOnTouchOutside(false);
-            dialog.setOnCancelListener(d -> latch.countDown());
-            dialog.setOnDismissListener(d -> latch.countDown());
-            deny.setOnClickListener(v -> dialog.dismiss());
-            allow.setOnClickListener(v -> {
-                if (!stopRequested.get()) approved.set(true);
-                dialog.dismiss();
+    private void showRuntimeApproval(AgentRuntime.Approval approval) {
+        dismissRuntimeApproval();
+        runtimeApprovalId = approval.id();
+        String title = approval.title(), detail = approval.detail();
+        // The content fills the screen, including on very small displays.
+        // Only the preview scrolls; the bottom action bar never scrolls.
+        LinearLayout sheet = vertical();
+        sheet.setBackgroundColor(BG);
+        final int inset = dp(18);
+        sheet.setPadding(inset, inset, inset, inset);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            sheet.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+                Insets bars = windowInsets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                view.setPadding(inset + bars.left, inset + bars.top,
+                        inset + bars.right, inset + bars.bottom);
+                return windowInsets;
             });
-            dialog.show();
-            Window window = dialog.getWindow();
-            if (window != null) {
-                window.setBackgroundDrawableResource(android.R.color.transparent);
-                window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT);
-                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
-            }
+        }
+
+        TextView heading = text("⚠ ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЯ", 18, WHITE, true);
+        padded(sheet, heading, 0);
+        padded(sheet, text(title, 15, BLUE, true), 10);
+        padded(sheet, text("Проверьте действие и его параметры. Разрешение действует один раз.",
+                12, MUTED, false), 10);
+
+        android.widget.CheckBox remember = new android.widget.CheckBox(this);
+        if (!approval.fingerprint().isEmpty()) {
+            remember.setText("Разрешить повтор той же проверки этого снимка до отзыва в профиле работы");
+            remember.setTextColor(WHITE);
+            sheet.addView(remember);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.setBackground(shape(PANEL, 3));
+        TextView preview = text(detail, 12, WHITE, false);
+        preview.setTextIsSelectable(true);
+        preview.setPadding(dp(12), dp(14), dp(12), dp(14));
+        scroll.addView(preview);
+        LinearLayout.LayoutParams content = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
+        content.topMargin = dp(14);
+        sheet.addView(scroll, content);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button deny = button("ОТКЛОНИТЬ", false);
+        Button allow = button("РАЗРЕШИТЬ", true);
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, dp(58), 1);
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, dp(58), 1);
+        right.leftMargin = dp(10);
+        actions.addView(deny, left);
+        actions.addView(allow, right);
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionParams.topMargin = dp(12);
+        sheet.addView(actions, actionParams);
+
+        Dialog dialog = new Dialog(this);
+        runtimeApprovalDialog = dialog;
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(sheet);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnCancelListener(d -> runtime.decide(approval.id(), false));
+        deny.setOnClickListener(v -> {
+            runtime.decide(approval.id(), false);
+            dialog.dismiss();
         });
-
-        boolean answered = false;
-        try {
-            long deadline = android.os.SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(5);
-            while (!stopRequested.get() && foreground &&
-                    android.os.SystemClock.elapsedRealtime() < deadline) {
-                if (latch.await(200, TimeUnit.MILLISECONDS)) {
-                    answered = true;
-                    break;
-                }
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        allow.setOnClickListener(v -> {
+            runtime.decide(approval.id(), true, remember.isChecked());
+            dialog.dismiss();
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
-        if (!answered) {
-            // Never leave a stale dialog that can be approved after the task timed out.
-            runOnUiThread(() -> {
-                if (active[0] != null && active[0].isShowing()) active[0].dismiss();
-            });
-        }
-        return answered && !stopRequested.get() && approved.get();
     }
 
     private void drawFiles() {
@@ -1267,16 +1360,18 @@ public final class MainActivity extends Activity {
         if (workspaceExport == null || !resumed || isFinishing() || isDestroyed()) return;
         if (workspaceExport.phase() == WorkspaceExportSession.Phase.READY) {
             if (workspaceExport.isOffered()) return;
-            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("application/zip");
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            intent.putExtra(Intent.EXTRA_TITLE, workspaceExport.openPicker());
-            try {
-                startActivityForResult(intent, REQ_WORKSPACE_EXPORT);
-            } catch (android.content.ActivityNotFoundException | SecurityException e) {
-                workspaceExport.cancelPicker("Не удалось открыть системное окно сохранения.");
-            }
+            workspaceExport.review(this, () -> {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/zip");
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                intent.putExtra(Intent.EXTRA_TITLE, workspaceExport.openPicker());
+                try {
+                    startActivityForResult(intent, REQ_WORKSPACE_EXPORT);
+                } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                    workspaceExport.cancelPicker("Не удалось открыть системное окно сохранения.");
+                }
+            });
             return;
         }
         WorkspaceExportSession.Result result = workspaceExport.result();
@@ -1314,39 +1409,14 @@ public final class MainActivity extends Activity {
                 .setView(name).setPositiveButton("Создать", (d, w) -> {
                     String path = name.getText().toString().trim();
                     try {
-                        if (workspace.resolve(path).exists()) throw new IOException("Файл уже существует");
-                        workspace.write(path, "");
+                        if (!workspace.applyReviewedChange(path, null, "")) throw new IOException("Файл уже существует");
                         draw(); editFile(path, "");
                     } catch (Exception e) { toast(e.getMessage()); }
                 }).setNegativeButton("Отмена", null).show();
     }
 
     private void editFile(String path, String content) {
-        EditText editor = field("Содержимое", content);
-        editor.setMinLines(9);
-        editor.setMaxLines(24);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(editor);
-        new AlertDialog.Builder(this).setTitle("📝 " + path).setView(scroll)
-                .setPositiveButton("Сохранить", (d, w) -> {
-                    try {
-                        workspaceZipExporter.requireFile(path);
-                        workspace.write(path, editor.getText().toString());
-                        toast("Сохранено: " + path);
-                        draw();
-                    } catch (Exception e) { toast(e.getMessage()); }
-                })
-                .setNeutralButton("Удалить", (d, w) -> {
-                    new AlertDialog.Builder(this).setTitle("Точно удалить " + path + "?")
-                            .setPositiveButton("Удалить", (dd, ww) -> {
-                                try {
-                                    workspaceZipExporter.requireFile(path);
-                                    workspace.delete(path);
-                                    draw();
-                                } catch (Exception e) { toast(e.getMessage()); }
-                            }).setNegativeButton("Отмена", null).show();
-                })
-                .setNegativeButton("Закрыть", null).show();
+        fileEditor.open(path, content);
     }
 
     private void importFile() {
@@ -1363,18 +1433,34 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_TERMUX_HELPER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri destination = data.getData();
+                termuxUiExecutor.execute(() -> {
+                    try {
+                        TermuxSetup.saveHelper(getApplicationContext(), destination);
+                        runOnUiThread(() -> toast("Помощник сохранён. Откройте настройку Termux для установки."));
+                    } catch (IOException | RuntimeException failure) {
+                        runOnUiThread(() -> toast("Сохранение помощника не подтверждено. Выберите другой документ."));
+                    }
+                });
+            }
+            return;
+        }
         if (requestCode == REQ_PROJECTS) {
             if (resultCode != RESULT_OK || data == null) return;
             String project = data.getStringExtra(ProjectsActivity.EXTRA_DIRECTORY);
             if (project == null) return;
             secrets.developerProject(project);
-            secrets.developerMode(true);
+            ProjectPermissions profiles = new ProjectPermissions(this);
+            secrets.developerMode(!WorkPolicy.EXPLAIN.equals(profiles.mode(secrets, true)));
             tab = 0;
             rememberChat();
             if (data.getBooleanExtra(ProjectsActivity.EXTRA_ANALYZE, false)) {
                 String analysis = "Изучи выбранный проект. Опиши его структуру, зависимости и конкретные проблемы.";
+                selectDraft();
                 chatDraft = chatDraft.trim().isEmpty() ? analysis : chatDraft + "\n\n" + analysis;
-                draftCursor = chatDraft.length();
+                draftEnd = draftCursor = chatDraft.length();
                 composer = null;
             }
             draw();
@@ -1403,6 +1489,10 @@ public final class MainActivity extends Activity {
         }
         if (requestCode != 100 || resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        workspaceBrowserExecutor.execute(() -> importTextFile(uri));
+    }
+
+    private void importTextFile(Uri uri) {
         String name = "import.txt";
         try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
@@ -1427,11 +1517,19 @@ public final class MainActivity extends Activity {
                 throw new IOException("Импорт поддерживает только текст UTF-8");
             String path = "imports/" + name;
             int suffix = 1;
-            while (workspace.resolve(path).exists()) path = "imports/" + suffix++ + "_" + name;
-            workspace.write(path, body);
-            toast("Импортировано: " + path);
-            if (tab == 2 && actionPanel == 1) openWorkspaceDirectory("imports");
-        } catch (Exception e) { toast("Импорт: " + e.getMessage()); }
+            while (!workspace.applyReviewedChange(path, null, body)) {
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Импорт прерван.");
+                path = "imports/" + suffix++ + "_" + name;
+            }
+            String imported = path;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                toast("Импортировано: " + imported);
+                if (tab == 2 && actionPanel == 1) openWorkspaceDirectory("imports");
+            });
+        } catch (Exception e) {
+            runOnUiThread(() -> { if (!isDestroyed()) toast("Импорт: " + e.getMessage()); });
+        }
     }
 
 
@@ -1538,7 +1636,7 @@ public final class MainActivity extends Activity {
         addControl(tests, "Shizuku · id", false, () -> testBridge(true));
         padded(content, tests, 6);
         padded(content, actionButton("Выполнить свою команду в Termux", this::promptTermuxCommand), 6);
-        if (running && activeAgent == null) {
+        if (running && !runtime.busy()) {
             padded(content, actionButton("Остановить ожидание", () -> {
                 stopRequested.set(true);
                 toast("Ожидание остановится. Уже запущенная команда может продолжиться.");
@@ -1651,18 +1749,21 @@ public final class MainActivity extends Activity {
         content.setPadding(dp(14), dp(4), dp(14), dp(12));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
-        padded(content, text("Остановите старый сервер Ctrl+C, если мост 0.8 ещё работает. "
-                + "Установите мост 0.9 в домашнюю папку Termux.", 13, WHITE, false), 4);
+        padded(content, text("Сохраните kent_bridge_server.py из этой сборки в Загрузки. В Termux один раз выполните "
+                + "termux-setup-storage и разрешите доступ к выбранному файлу. Остановите старый помощник Ctrl+C.", 13, WHITE, false), 4);
+        Button saveHelper = button("Сохранить помощник", false);
+        saveHelper.setOnClickListener(v -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, "kent_bridge_server.py"), REQ_TERMUX_HELPER);
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                toast("Системное окно сохранения документов недоступно.");
+            }
+        });
+        content.addView(saveHelper);
         termuxSetupCommand(content, "Скопировать установку",
-                "pkg install -y python curl && mkdir -p \"$HOME/.kent-bridge\" && (\n" +
-                        "  umask 077\n" +
-                        "  tmp=$(mktemp \"$HOME/.kent-bridge/server.XXXXXX\") || exit\n" +
-                        "  trap 'rm -f -- \"$tmp\"' EXIT\n" +
-                        "  curl --proto '=https' --proto-redir '=https' -fSL '" +
-                        "https://raw.githubusercontent.com/slavalukanov59-debug/kent-code-android/" +
-                        "0811a4e815ac6d9aec726bba5703971979fb3556/tools/kent_bridge_server.py' -o \"$tmp\" &&\n" +
-                        "  mv -f -- \"$tmp\" \"$HOME/.kent-bridge/server.py\"\n" +
-                        ")");
+                "pkg install python && mkdir -p \"$HOME/.kent-bridge\" && "
+                + "install -m 600 \"$HOME/storage/downloads/kent_bridge_server.py\" \"$HOME/.kent-bridge/server.py\"");
         padded(content, text("Для фонового запуска включите внешние команды в Termux, затем выдайте "
                 + "RUN_COMMAND в Kent. Если Android не покажет запрос, откройте дополнительные разрешения Kent "
                 + "в настройках Android.", 13, WHITE, false), 12);
@@ -1791,6 +1892,11 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == 747) {
+            if (results.length == 0 || results[0] != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                toast("Уведомления отключены. Приостановить задачу можно в KENT.");
+            return;
+        }
         if (requestCode == 403 && bridge != null) {
             toast(bridge.hasPermission() ? "Разрешение Termux получено" :
                     "Не разрешено. Проверь дополнительные разрешения KENT CODE RED в настройках Android.");
@@ -1897,7 +2003,7 @@ public final class MainActivity extends Activity {
     }
 
     private static int missionColor(String status) {
-        if (MissionStore.DONE.equals(status)) return GREEN;
+        if (MissionStore.DONE.equals(status) || MissionStore.ANSWERED.equals(status)) return GREEN;
         if (MissionStore.RUNNING.equals(status)) return BLUE;
         if (MissionStore.ERROR.equals(status) || MissionStore.REVIEW.equals(status)) return GOLD;
         return MUTED;
@@ -1981,14 +2087,14 @@ public final class MainActivity extends Activity {
         LinearLayout controls = new LinearLayout(this);
         boolean active = MissionStore.RUNNING.equals(mission.status);
         boolean anyActive = taskRunning();
-        if (active && running) {
+        if (active && runtime.busy()) {
             addControl(controls, "Пауза", true, () -> pauseMission(mission));
         }
         if (mission.canResume() && !anyActive) {
             addControl(controls, MissionStore.WAITING.equals(mission.status) ? "Запустить" : "Продолжить",
                     true, () -> confirmResume(mission));
         }
-        if (mission.canResume() || (active && running)) {
+        if (mission.canResume() || (active && runtime.busy())) {
             addControl(controls, "Отменить", false, () -> confirmCancel(mission));
         }
         addControl(controls, "Журнал", false, () -> {
@@ -2035,8 +2141,15 @@ public final class MainActivity extends Activity {
 
     private void populateMissionDetails(LinearLayout details, MissionStore.Mission mission) {
         missionDetail(details, "Задача", mission.goal);
+        padded(details, actionButton("Открыть чат задачи", () ->
+                new ChatHistoryPanel(this, journal, workspaceBrowserExecutor, mission.id).open()), 5);
+        missionDetail(details, "Подключение", mission.provider);
+        if (!mission.lastTool.isEmpty()) missionDetail(details, "Последний инструмент", mission.lastTool);
         if (mission.developerMode) {
             missionDetail(details, "Проект", mission.projectId);
+            if (!mission.projectId.isEmpty()) missionDetail(details, "Запись в проект",
+                    new ProjectPermissions(this).editsAllowed(mission.projectId)
+                            ? "Обычные правки разрешены" : "С подтверждением пользователя");
             missionDetail(details, "План", mission.plan);
             StringBuilder phases = new StringBuilder();
             mission.phaseStatus.forEach((phase, value) -> {
@@ -2100,8 +2213,7 @@ public final class MainActivity extends Activity {
             if (prompt.isEmpty()) { goal.setError("Опишите задачу"); return; }
             try {
                 boolean developer = secrets.developerMode();
-                missionStore.create(prompt, secrets.provider(), secrets.model(), "", developer,
-                        developer ? secrets.developerProject() : "");
+                newRoutedMission(prompt, "", developer, false);
                 dialog.dismiss();
                 draw();
             } catch (RuntimeException e) { toast(e.getMessage()); }
@@ -2110,13 +2222,31 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmResume(MissionStore.Mission chosen) {
+        if (chosen.fileAction.isEmpty() || !chosen.needsReview()) {
+            showResumeConfirmation(chosen);
+            return;
+        }
+        executor.submit(() -> {
+            try {
+                String current = chosen.fileProject.isEmpty() ? missionWorkspace(chosen).currentText(chosen.filePath)
+                        : projects.currentText(chosen.fileProject, chosen.filePath);
+                missionStore.reconcileFile(chosen, current);
+            } catch (IOException failure) {
+                // Inaccessible files retain their unknown result and require review.
+            }
+            runOnUiThread(() -> { if (!isDestroyed() && foreground) showResumeConfirmation(chosen); });
+        });
+    }
+
+    private void showResumeConfirmation(MissionStore.Mission chosen) {
         if (taskRunning()) { toast("Дождитесь остановки текущей задачи."); return; }
         MissionStore.Mission current = missionStore.find(chosen.id);
         if (current == null || !current.canResume()) { draw(); return; }
         boolean review = current.needsReview();
-        String provider = secrets.provider();
-        String model = secrets.model();
+        String provider = current.provider;
+        String model = current.model;
         String message = "Запрос отправится провайдеру " + provider + " · " + model + ".";
+        if (!current.workMode.isEmpty()) message += "\nПрава задачи: " + WorkPolicy.label(current.workMode);
         if (current.attempts > 0) {
             message += "\nБудут использованы исходная задача, контрольная точка и недавние события этой миссии.";
         }
@@ -2130,7 +2260,8 @@ public final class MainActivity extends Activity {
                 .setPositiveButton(review ? "Проверено, продолжить" : "Запустить", (d, w) -> {
                     if (taskRunning()) return;
                     try {
-                        String key = activeKey();
+                        ModelRouting.requireSameAccount(current, secrets.profile(provider), secrets);
+                        String key = profileKey(provider);
                         missionWorkspace(current);
                         MissionStore.Mission active = missionStore.resume(current.id, provider, model, review);
                         String prompt = current.attempts == 0 || current.developerMode ? active.goal : current.resumePrompt();
@@ -2148,7 +2279,7 @@ public final class MainActivity extends Activity {
 
     private void pauseMission(MissionStore.Mission chosen) {
         MissionStore.Mission active = missionStore.active();
-        if (activeAgent == null || active == null || !chosen.id.equals(active.id)) {
+        if (!runtime.busy() || active == null || !chosen.id.equals(active.id)) {
             toast("Задача уже останавливается.");
             return;
         }
@@ -2165,7 +2296,7 @@ public final class MainActivity extends Activity {
                     try {
                         MissionStore.Mission active = missionStore.active();
                         if (active != null && active.id.equals(chosen.id)) {
-                            if (activeAgent != null) requestStop(MissionStore.CANCELLED);
+                            if (runtime.busy()) requestStop(MissionStore.CANCELLED);
                             else toast("Дождитесь завершения остановки.");
                         } else {
                             missionStore.cancel(chosen.id);
@@ -2235,7 +2366,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showMemory() {
-        String state = missionStore.loadFailed() ? "\nСостояние задач не удалось прочитать. Доступен экспорт исходного файла." : "";
+        String state = missionStore.loadFailed() ? "\nНе удалось прочитать файл задач. Исходник сохранён в памяти приложения. Доступен экспорт истории чата и настроек." : "";
         new AlertDialog.Builder(this).setTitle("Локальная память")
                 .setMessage("Задач: " + missionStore.list().size() + "\nМодель: " + secrets.model() +
                         "\nНа устройстве хранятся чат, задачи, журнал действий и контрольные точки." + state)
@@ -2261,7 +2392,7 @@ public final class MainActivity extends Activity {
                 if (output == null) throw new IOException("Не удалось открыть документ.");
                 try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(output)) {
                     zip.putNextEntry(new java.util.zip.ZipEntry("missions.json"));
-                    missionStore.export(zip);
+                    missionStore.exportReadable(zip);
                     zip.closeEntry();
                     zip.putNextEntry(new java.util.zip.ZipEntry("chat.jsonl"));
                     journal.export(zip);
@@ -2292,8 +2423,11 @@ public final class MainActivity extends Activity {
                     if (taskRunning()) return;
                     try {
                         missionStore.clear();
+                        historyGeneration++;
                         journal.clear();
+                        getSharedPreferences("kent_chat_drafts", MODE_PRIVATE).edit().clear().apply();
                         tokenMeter.clear();
+                        SecureKeyStore.checked(secrets.ledger.edit().clear());
                         messages.clear();
                         draw();
                         toast("Локальная память очищена.");
@@ -2327,7 +2461,7 @@ public final class MainActivity extends Activity {
             boolean created = false;
             try {
                 String id = LabWorkspace.create(getApplicationContext());
-                missionStore.create(SensitiveData.redact(goal), secrets.provider(), secrets.model(), id);
+                newRoutedMission(SensitiveData.redact(goal), id, false, false);
                 created = true;
             } catch (IOException | RuntimeException e) {
                 // Show the failure on the UI thread when setup has finished.
@@ -2355,48 +2489,17 @@ public final class MainActivity extends Activity {
         mainArea.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        padded(content, text("Провайдер", 13, WHITE, true), 0);
-        Spinner providers = new Spinner(this);
-        String[] names = {"OpenRouter", "AI Flex"};
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(
-                this, android.R.layout.simple_spinner_dropdown_item, names);
-        providers.setAdapter(adapter);
-        providers.setSelection(secrets.provider().equals("openrouter") ? 0 : 1);
-        padded(content, providers, 4);
-
-        padded(content, text("Модель", 13, WHITE, true), 8);
-        EditText model = field("Идентификатор модели", secrets.model());
-        model.setSingleLine(true);
-        padded(content, model, 4);
-
-        LinearLayout presets = new LinearLayout(this);
-        addControl(presets, "Быстрая", false, () -> model.setText("deepseek-v4.1-flash-1017"));
-        addControl(presets, "Для кода", false, () -> model.setText("claude-sonnet-5-5"));
-        addControl(presets, "Мощная", false, () -> model.setText("claude-opus-5-5"));
-        padded(content, presets, 5);
-        presets.setVisibility(secrets.provider().equals("ai_flex") ? View.VISIBLE : View.GONE);
-
-        padded(content, text("Ключ API", 13, WHITE, true), 10);
-        EditText key = field("Пустое поле сохранит текущий ключ", "");
-        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
-                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        key.setSingleLine(true);
-        key.setSaveEnabled(false);
-        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        padded(content, key, 4);
-
-        providers.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                String selected = pos == 0 ? "openrouter" : "ai_flex";
-                model.setText(secrets.modelFor(selected));
-                presets.setVisibility(selected.equals("ai_flex") ? View.VISIBLE : View.GONE);
-                key.setText("");
-                if (!selected.equals(secrets.provider())) resetCredits();
-            }
-
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        if (connectionPanel == null) connectionPanel = new ConnectionPanel(this, secrets, this::taskRunning, () -> {
+            resetCredits();
+            draw();
         });
-
+        ConnectionProfile active = secrets.profile(secrets.provider());
+        padded(content, text(active.name, 16, WHITE, true), 0);
+        padded(content, text(active.baseUrl + " · " + active.dialect, 13, MUTED, false), 2);
+        padded(content, actionButton("Подключения API", connectionPanel::open), 5);
+        String modelAction = "pinned".equals(ModelRouting.mode(secrets, active.id))
+                ? (secrets.model().isEmpty() ? "Выбрать модель" : "Модели · " + secrets.model()) : "Модели · Автовыбор";
+        padded(content, actionButton(modelAction, connectionPanel::activeCatalog), 4);
         CheckBox autopilot = new CheckBox(this);
         autopilot.setText("Автопилот для локальной рабочей папки");
         autopilot.setTextColor(WHITE);
@@ -2408,50 +2511,20 @@ public final class MainActivity extends Activity {
                 "Удаление, запись после возобновления и изменения KENT LAB требуют подтверждения.",
                 12, MUTED, false), 2);
 
-        Button save = button("Сохранить настройки", true);
-        padded(content, save, 11);
-        save.setOnClickListener(view -> {
-            if (taskRunning()) { toast("Сначала приостановите текущую задачу"); return; }
-            try {
-                String selected = providers.getSelectedItemPosition() == 0 ? "openrouter" : "ai_flex";
-                String newModel = model.getText().toString().trim();
-                if (newModel.isEmpty()) throw new IllegalArgumentException("Укажите модель");
-                String value = key.getText().toString().trim();
-                if (!value.isEmpty()) secrets.saveProviderKey(selected, value);
-                secrets.provider(selected);
-                secrets.model(newModel);
-                secrets.autopilotEnabled(autopilot.isChecked());
-                resetCredits();
-                key.setText("");
-                toast("Настройки сохранены");
-                tab = 0;
-                draw();
-            } catch (Exception e) {
-                toast("Ошибка настроек: " + e.getMessage());
-            }
+        autopilot.setOnClickListener(v -> {
+            if (taskRunning()) {
+                autopilot.setChecked(secrets.autopilotEnabled());
+                toast("Сначала приостановите текущую задачу.");
+            } else secrets.autopilotEnabled(autopilot.isChecked());
         });
-
-        Button clearKey = actionButton("Удалить ключ провайдера", () -> {
-            if (taskRunning()) { toast("Сначала приостановите текущую задачу"); return; }
-            new AlertDialog.Builder(this).setTitle("Удалить ключ выбранного провайдера?")
-                    .setNegativeButton("Отмена", null)
-                    .setPositiveButton("Удалить", (dialog, which) -> {
-                        if (taskRunning()) { toast("Задача уже выполняется"); return; }
-                        try {
-                            String selected = providers.getSelectedItemPosition() == 0 ? "openrouter" : "ai_flex";
-                            secrets.saveProviderKey(selected, "");
-                            resetCredits();
-                            toast("Ключ удалён");
-                        } catch (Exception e) { toast("Не удалось удалить ключ"); }
-                    }).show();
-        });
-        padded(content, clearKey, 6);
-
-        padded(content, actionButton("Баланс на сайте провайдера", this::openCreditSite), 6);
+        if (active.kind.equals("ai_flex") || active.kind.equals("openrouter"))
+            padded(content, actionButton("Баланс на сайте провайдера", this::openCreditSite), 6);
         padded(content, text("Локальные данные", 14, WHITE, true), 16);
         padded(content, actionButton("Память агента", this::showMemory), 5);
         padded(content, actionButton("Экспорт памяти", this::exportMemory), 5);
         padded(content, actionButton("Очистить память задач", this::confirmClearMemory), 5);
+        padded(content, actionButton("Посмотреть историю чата", () ->
+                new ChatHistoryPanel(this, journal, workspaceBrowserExecutor, null).open()), 5);
         padded(content, actionButton("Экспорт журнала чата", this::exportJournal), 5);
         padded(content, actionButton("Очистить чат", () -> {
             if (taskRunning()) { toast("Сначала приостановите текущую задачу"); return; }
@@ -2460,7 +2533,9 @@ public final class MainActivity extends Activity {
                     .setPositiveButton("Удалить", (dialog, which) -> {
                         if (taskRunning()) { toast("Задача уже выполняется"); return; }
                         try {
+                            historyGeneration++;
                             journal.clear();
+                            getSharedPreferences("kent_chat_drafts", MODE_PRIVATE).edit().clear().apply();
                             messages.clear();
                             expandedChat.clear();
                             chatAnchor = ChatTimeline.Anchor.latest();
@@ -2475,9 +2550,12 @@ public final class MainActivity extends Activity {
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 
     @Override protected void onDestroy() {
-        if (!stopRequested.get()) requestStop(MissionStore.PAUSED);
+        if (runtime != null) runtime.detach(this);
+        dismissRuntimeApproval();
+        stopRequested.set(true);
         mainHandler.removeCallbacksAndMessages(null);
         if (githubPanel != null) githubPanel.close();
+        if (connectionPanel != null) connectionPanel.close();
         executor.shutdown();
         creditExecutor.shutdownNow();
         workspaceBrowserExecutor.shutdownNow();

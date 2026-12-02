@@ -25,11 +25,12 @@ import java.util.UUID;
 /** On-device chat history stored in two private JSONL segments. */
 public final class ChatJournal {
     public static final class Record {
-        public final String id, title, text;
+        public final String id, missionId, title, text;
         public final long time;
 
-        private Record(String id, long time, String title, String text) {
+        private Record(String id, String missionId, long time, String title, String text) {
             this.id = id;
+            this.missionId = missionId;
             this.time = time;
             this.title = title;
             this.text = text;
@@ -50,15 +51,20 @@ public final class ChatJournal {
         previous = new File(directory, "kent_chat_previous.jsonl");
     }
 
-    public synchronized Record append(String title, String text) throws IOException {
+    public Record append(String title, String text) throws IOException {
+        return append("", title, text);
+    }
+
+    public synchronized Record append(String missionId, String title, String text) throws IOException {
         String full = text == null ? "" : text;
-        full = limit(full, MAX_RECORD_CHARS, "\n[Запись сокращена до предела журнала]");
+        full = limit(SensitiveData.redact(full), MAX_RECORD_CHARS, "\n[Запись сокращена до предела журнала]");
         String author = limit(title == null ? "КЕНТ" : title, 256, "…");
-        Record record = new Record(UUID.randomUUID().toString(), System.currentTimeMillis(), author, full);
+        Record record = new Record(UUID.randomUUID().toString(), missionId, System.currentTimeMillis(), author, full);
         JSONObject row = new JSONObject();
         try {
             row.put("id", record.id);
             row.put("time", record.time);
+            if (!missionId.isEmpty()) row.put("missionId", missionId);
             row.put("title", record.title);
             row.put("text", record.text);
         } catch (JSONException e) {
@@ -94,15 +100,39 @@ public final class ChatJournal {
     }
 
     public synchronized List<Record> recent(int limit) {
+        return page(null, "", limit);
+    }
+
+    /** Null scope includes all messages, including unassigned records from earlier versions. */
+    synchronized List<Record> page(String missionId, String beforeId, int limit) {
         ArrayDeque<Record> records = new ArrayDeque<>();
+        Cursor cursor = new Cursor(missionId, beforeId);
         if (limit > 0) {
-            readTail(current, records, limit);
-            readTail(previous, records, limit);
+            readTail(current, records, limit, cursor);
+            readTail(previous, records, limit, cursor);
         }
         return new ArrayList<>(records);
     }
 
-    private static void readTail(File file, ArrayDeque<Record> records, int limit) {
+    private static final class Cursor {
+        final String missionId;
+        String beforeId;
+
+        Cursor(String missionId, String beforeId) {
+            this.missionId = missionId;
+            this.beforeId = beforeId;
+        }
+
+        boolean includes(String id, String scope) {
+            if (!beforeId.isEmpty()) {
+                if (beforeId.equals(id)) beforeId = "";
+                return false;
+            }
+            return missionId == null || missionId.equals(scope);
+        }
+    }
+
+    private static void readTail(File file, ArrayDeque<Record> records, int limit, Cursor cursor) {
         if (!file.isFile() || records.size() >= limit) return;
         try (RandomAccessFile data = new RandomAccessFile(file, "r")) {
             byte[] chunk = new byte[8192];
@@ -116,7 +146,7 @@ public final class ChatJournal {
                 data.readFully(chunk, 0, size);
                 for (int i = size - 1; i >= 0 && records.size() < limit; i--) {
                     if (chunk[i] == '\n') {
-                        if (!oversized) addRow(row, end + i + 1, records);
+                        if (!oversized) addRow(row, end + i + 1, records, cursor);
                         row.reset();
                         oversized = false;
                     } else if (row.size() < MAX_ROW_BYTES) {
@@ -126,13 +156,13 @@ public final class ChatJournal {
                     }
                 }
             }
-            if (end == 0 && records.size() < limit && !oversized) addRow(row, 0, records);
+            if (end == 0 && records.size() < limit && !oversized) addRow(row, 0, records, cursor);
         } catch (IOException ignored) {
             // Keep readable records on an I/O error.
         }
     }
 
-    private static void addRow(ByteArrayOutputStream row, long offset, ArrayDeque<Record> records) {
+    private static void addRow(ByteArrayOutputStream row, long offset, ArrayDeque<Record> records, Cursor cursor) {
         if (row.size() == 0) return;
         byte[] bytes = row.toByteArray();
         for (int left = 0, right = bytes.length - 1; left < right; left++, right--) {
@@ -145,9 +175,11 @@ public final class ChatJournal {
             JSONObject data = new JSONObject(line);
             String id = data.optString("id", "");
             if (id.isEmpty()) id = UUID.nameUUIDFromBytes((offset + "\n" + line).getBytes(StandardCharsets.UTF_8)).toString();
-            String preview = limit(data.optString("text", ""), PREVIEW_CHARS,
+            String mission = data.optString("missionId", "");
+            if (!cursor.includes(id, mission)) return;
+            String preview = limit(SensitiveData.redact(data.optString("text", "")), PREVIEW_CHARS,
                     "\n[Просмотр сокращён. Полный текст доступен в экспорте]");
-            records.addFirst(new Record(id, data.optLong("time"), data.optString("title", "КЕНТ"), preview));
+            records.addFirst(new Record(id, mission, data.optLong("time"), data.optString("title", "КЕНТ"), preview));
         } catch (JSONException ignored) {
             // A process can end in the middle of one record.
         }
@@ -167,6 +199,8 @@ public final class ChatJournal {
             while ((line = reader.readLine()) != null) {
                 try {
                     JSONObject data = new JSONObject(line);
+                    data.put("text", SensitiveData.redact(data.optString("text")));
+                    data.put("title", SensitiveData.redact(data.optString("title")));
                     output.write((data + "\n").getBytes(StandardCharsets.UTF_8));
                 } catch (JSONException ignored) {
                     // Keep the exported JSONL readable after an interrupted write.

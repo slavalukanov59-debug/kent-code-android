@@ -1,20 +1,15 @@
 package ai.kent.code;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 
 /** Only app-private project files. This is not a sandbox for arbitrary shell commands. */
 public final class SafeWorkspace {
@@ -24,8 +19,14 @@ public final class SafeWorkspace {
     private final File root;
     private final Path exportAnchor;
     private final Path exportLocation;
+    private final Path stagingParent;
 
     public SafeWorkspace(File rootDir) throws IOException {
+        this(rootDir, rootDir.getCanonicalFile().toPath().getParent());
+    }
+
+    SafeWorkspace(File rootDir, Path stagingParent) throws IOException {
+        this.stagingParent = stagingParent;
         if (!rootDir.exists() && !rootDir.mkdirs()) throw new IOException("Не удалось создать рабочую папку");
         root = rootDir.getCanonicalFile();
         Path location = rootDir.getAbsoluteFile().toPath().normalize();
@@ -37,6 +38,8 @@ public final class SafeWorkspace {
     }
 
     public File root() { return root; }
+
+    Path stagingParent() { return stagingParent; }
 
     Path exportAnchor() { return exportAnchor; }
 
@@ -102,28 +105,7 @@ public final class SafeWorkspace {
     }
 
     private String read(String path, int limit) throws IOException {
-        Path file = projectPath(path).toPath();
-        BasicFileAttributes attrs = requireSingleFile(file);
-        if (attrs.size() > limit) throw new IOException("Файл превышает предел одной текстовой операции: " + limit + " байт");
-        ByteArrayOutputStream output = new ByteArrayOutputStream((int) attrs.size());
-        try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                if (read > limit - output.size()) throw new IOException("Файл вырос во время чтения");
-                output.write(buffer, 0, read);
-            }
-        }
-        BasicFileAttributes after = requireSingleFile(file);
-        if (!Objects.equals(after.fileKey(), attrs.fileKey()) || !after.lastModifiedTime().equals(attrs.lastModifiedTime()) ||
-                after.size() != attrs.size() || output.size() != attrs.size()) {
-            throw new IOException("Файл изменился во время чтения. Повторите операцию.");
-        }
-        try {
-            return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(output.toByteArray())).toString();
-        } catch (java.nio.charset.CharacterCodingException e) {
-            throw new IOException("Доступны текстовые файлы UTF-8");
-        }
+        return new WorkspaceZipExporter(this).readText(path, limit);
     }
 
     public String readPreview(String path) throws IOException { return read(path); }
@@ -133,25 +115,8 @@ public final class SafeWorkspace {
     }
 
     private void write(String path, String content, int limit) throws IOException {
-        File file = projectPath(path);
-        if (file.exists()) requireSingleFile(file.toPath());
-        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > limit) throw new IOException("Файл превышает предел одной записи: " + limit + " байт");
-        File parent = file.getParentFile();
-        if (!parent.exists() && !parent.mkdirs()) throw new IOException("Не удалось создать папку");
-        // Avoid partially written files when possible.
-        File temp = File.createTempFile(".kent-", ".tmp", parent);
-        try {
-            Files.write(temp.toPath(), bytes);
-            try {
-                Files.move(temp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
-                Files.move(temp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            temp.delete();
-        }
+        if (!new WorkspaceZipExporter(this).replaceText(path, null, false, content, limit))
+            throw new IOException("Файл изменился во время записи. Перечитайте его.");
     }
 
     synchronized String currentText(String path) throws IOException {
@@ -167,30 +132,16 @@ public final class SafeWorkspace {
     }
 
     synchronized boolean applyProjectText(String path, String before, String after) throws IOException {
-        if (!Objects.equals(projectCurrentText(path), before)) return false;
-        write(path, after, MAX_PROJECT_EDIT_BYTES);
-        return true;
+        return new WorkspaceZipExporter(this).replaceText(path, before, true, after, MAX_PROJECT_EDIT_BYTES);
     }
 
     synchronized boolean applyReviewedChange(String path, String before, String after) throws IOException {
-        if (!Objects.equals(currentText(path), before)) return false;
-        if (after == null) delete(path);
-        else write(path, after);
-        return true;
+        return new WorkspaceZipExporter(this).replaceText(path, before, true, after, MAX_WRITE_BYTES);
     }
 
     public synchronized void delete(String path) throws IOException {
-        Path file = projectPath(path).toPath();
-        requireSingleFile(file);
-        Files.delete(file);
-    }
-
-    private static BasicFileAttributes requireSingleFile(Path file) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        if (!attrs.isRegularFile() || !Integer.valueOf(1).equals(Files.getAttribute(file, "unix:nlink", LinkOption.NOFOLLOW_LINKS))) {
-            throw new IOException("Доступны только обычные файлы без ссылок");
-        }
-        return attrs;
+        if (!new WorkspaceZipExporter(this).replaceText(path, null, false, null, MAX_WRITE_BYTES))
+            throw new IOException("Файл изменился во время удаления. Перечитайте его.");
     }
 
     public String editPreview(String path, String oldText, String newText, boolean replaceAll) throws IOException {

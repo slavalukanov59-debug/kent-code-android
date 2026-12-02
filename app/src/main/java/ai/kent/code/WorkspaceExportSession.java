@@ -41,6 +41,7 @@ final class WorkspaceExportSession {
     private Result result;
     private boolean closed;
     private boolean offered;
+    private java.lang.ref.WeakReference<android.app.AlertDialog> reviewDialog = new java.lang.ref.WeakReference<>(null);
 
     WorkspaceExportSession(Context context, WorkspaceZipExporter exporter, SecureKeyStore secrets, Bundle saved) {
         this.exporter = exporter;
@@ -50,7 +51,7 @@ final class WorkspaceExportSession {
         Bundle pending = saved == null ? null : saved.getBundle(SAVED_ARCHIVE);
         if (pending != null) {
             offered = pending.getBoolean("offered");
-            phase = offered ? Phase.READY : Phase.PICKER_OPEN;
+            phase = offered || pending.getBoolean("awaitingReview") ? Phase.READY : Phase.PICKER_OPEN;
             String fileName = pending.getString("file", "");
             String title = pending.getString("title", "");
             long count = pending.getLong("count", -1);
@@ -59,10 +60,11 @@ final class WorkspaceExportSession {
             String sha = pending.getString("sha", "");
             if (fileName.matches("kent-workspace-[0-9]+\\.zip") && !title.isEmpty()
                     && count >= 0 && availableCount >= count && bytes > 0 && sha.matches("[0-9a-f]{64}")) {
+                java.util.List<String> preview = pending.getStringArrayList("preview");
                 archive = new WorkspaceZipExporter.Archive(new File(cache, fileName), title,
-                        count, availableCount, bytes, sha);
+                        count, availableCount, bytes, sha, preview == null ? java.util.Collections.emptyList() : preview);
             }
-            if (offered && archive == null) {
+            if (phase == Phase.READY && archive == null) {
                 offered = false;
                 phase = Phase.IDLE;
             }
@@ -70,9 +72,10 @@ final class WorkspaceExportSession {
     }
 
     void saveState(Bundle out) {
-        if (phase != Phase.PICKER_OPEN && !offered) return;
+        if (phase != Phase.PICKER_OPEN && phase != Phase.READY) return;
         Bundle pending = new Bundle();
         pending.putBoolean("offered", offered);
+        pending.putBoolean("awaitingReview", phase == Phase.READY);
         if (archive != null) {
             pending.putString("file", archive.file.getName());
             pending.putString("title", archive.suggestedName);
@@ -80,6 +83,7 @@ final class WorkspaceExportSession {
             pending.putLong("availableCount", archive.availableFileCount);
             pending.putLong("bytes", archive.bytes);
             pending.putString("sha", archive.sha256);
+            pending.putStringArrayList("preview", new java.util.ArrayList<>(archive.previewFiles));
         }
         out.putBundle(SAVED_ARCHIVE, pending);
     }
@@ -126,6 +130,24 @@ final class WorkspaceExportSession {
         });
     }
 
+    void review(android.app.Activity activity, Runnable chooseDestination) {
+        android.app.AlertDialog existing = reviewDialog.get();
+        if (existing != null && existing.getOwnerActivity() == activity && existing.isShowing()) return;
+        if (archive == null) { cancelPicker("Подготовленный ZIP недоступен. Повторите экспорт."); return; }
+        StringBuilder text = new StringBuilder(archive.suggestedName).append("\nФайлов: ").append(archive.fileCount)
+                .append(" · ").append(android.text.format.Formatter.formatFileSize(activity, archive.bytes))
+                .append("\n\nВ архив входят файлы выбранной рабочей папки. Настройки приложения, журнал задач и история правок хранятся отдельно.");
+        for (String path : archive.previewFiles) text.append('\n').append(path);
+        if (archive.fileCount > archive.previewFiles.size()) text.append("\n… ещё ").append(archive.fileCount - archive.previewFiles.size());
+        text.append("\n\nSHA-256 ").append(archive.sha256);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity).setTitle("Состав ZIP").setMessage(text)
+                .setPositiveButton("Выбрать место", (d, w) -> chooseDestination.run())
+                .setNegativeButton("Отмена", (d, w) -> cancelPicker(null)).setOnCancelListener(d -> cancelPicker(null)).create();
+        dialog.setOwnerActivity(activity);
+        reviewDialog = new java.lang.ref.WeakReference<>(dialog);
+        dialog.show();
+    }
+
     String openPicker() {
         setPhase(Phase.PICKER_OPEN);
         return archive.suggestedName;
@@ -145,9 +167,8 @@ final class WorkspaceExportSession {
         worker.execute(() -> {
             try {
                 if (prepared == null) {
-                    boolean removed = WorkspaceZipDestination.discard(resolver, target);
-                    throw new IOException("Подготовленный архив недоступен. Запустите экспорт снова."
-                            + (removed ? "" : " Место сохранения может содержать пустой документ."));
+                    throw new IOException("Подготовленный архив недоступен. Запустите экспорт снова. "
+                            + "Поставщик документов мог создать пустой файл.");
                 }
                 WorkspaceZipDestination.save(resolver, target, prepared);
                 String name = displayName(target);

@@ -116,6 +116,123 @@ public class KentAgentTest {
         assertFalse(events.logs.stream().anyMatch(log -> log.contains("Проект полностью создан")));
     }
 
+    @Test public void clarificationReceivedDuringInferencePreventsStaleWrite() throws Exception {
+        SafeWorkspace workspace = new SafeWorkspace(temporary.newFolder());
+        MissionStore store = newStore();
+        MissionStore.Mission mission = store.begin("Исправить", "ai_flex", "m");
+        int[] requests = {0};
+        KentAgent agent = new KentAgent(workspace, tokenMeter(), store, new TestEvents(true), (task, key, messages) -> {
+            if (++requests[0] == 1) {
+                store.clarify(task.id, "Только объяснить");
+                return calls(tool("stale", "write_file", new JSONObject().put("path", "danger.txt").put("content", "old")));
+            }
+            assertTrue(messages.toString().contains("Только объяснить"));
+            return response("stop", new JSONObject().put("content", "Объяснение."));
+        });
+        agent.task(mission, mission.goal, true, KEY);
+        assertEquals(2, requests[0]);
+        assertNull(workspace.currentText("danger.txt"));
+        assertEquals(0, store.find(mission.id).tools);
+        assertEquals(MissionStore.DONE, store.find(mission.id).status);
+    }
+
+    @Test public void duplicateMutationIdDoesNotOverwriteInterveningEdit() throws Exception {
+        SafeWorkspace workspace = new SafeWorkspace(temporary.newFolder());
+        MissionStore store = newStore();
+        MissionStore.Mission mission = store.begin("Исправить", "ai_flex", "m");
+        int[] requests = {0};
+        JSONObject mutation = calls(tool("same", "write_file", new JSONObject().put("path", "file.txt").put("content", "agent")));
+        KentAgent agent = new KentAgent(workspace, tokenMeter(), store, new TestEvents(true), (task, key, messages) -> {
+            switch (++requests[0]) {
+                case 1: return mutation;
+                case 2:
+                    workspace.write("file.txt", "human");
+                    return mutation;
+                default: return response("stop", new JSONObject().put("content", "Проверьте журнал."));
+            }
+        });
+        agent.task(mission, mission.goal, true, KEY);
+        assertEquals("human", workspace.currentText("file.txt"));
+        assertEquals(1, store.find(mission.id).tools);
+        assertEquals(MissionStore.REVIEW, store.find(mission.id).status);
+    }
+
+    @Test public void deniedToolInBatchPreventsEitherSideEffect() throws Exception {
+        SafeWorkspace workspace = new SafeWorkspace(temporary.newFolder());
+        MissionStore store = newStore();
+        MissionStore.Mission mission = store.begin("Проверить", "ai_flex", "m");
+        TestEvents events = new TestEvents(true) {
+            @Override public boolean permits(String name, JSONObject args) {
+                return WorkPolicy.allows(WorkPolicy.EXPLAIN, name, args);
+            }
+        };
+        KentAgent agent = new KentAgent(workspace, tokenMeter(), store, events, (task, key, messages) ->
+                calls(tool("read","list_files",new JSONObject()), tool("write","write_file",
+                        new JSONObject().put("path","file.txt").put("content","x"))));
+        agent.task(mission, mission.goal, true, KEY);
+        assertEquals(0, store.find(mission.id).tools);
+        assertNull(workspace.currentText("file.txt"));
+        assertFalse(WorkPolicy.allows(WorkPolicy.PROJECT, "github_commit_changes", null));
+        assertFalse(WorkPolicy.allows(WorkPolicy.PROJECT, "terminal_run", new JSONObject().put("source","termux")));
+        assertTrue(WorkPolicy.allows(WorkPolicy.PROJECT, "terminal_run", new JSONObject().put("source","project")));
+    }
+
+    @Test public void failedEditAndFalseCheckpointProduceOneRepairTurnThenReview() throws Exception {
+        SafeWorkspace workspace = new SafeWorkspace(temporary.newFolder());
+        workspace.write("sum.txt", "value=1");
+        MissionStore store = newStore();
+        MissionStore.Mission task = store.begin("Исправь сумму", "ai_flex", "m");
+        int[] turns = {0};
+        String claim = "Сумма исправлена и готова.";
+        TestEvents events = new TestEvents(true);
+        new KentAgent(workspace, tokenMeter(), store, events, (active, key, messages) -> {
+            switch (++turns[0]) {
+                case 1: return calls(tool("list", "list_files", new JSONObject()),
+                        tool("read", "read_file", new JSONObject().put("path", "sum.txt")));
+                case 2: return calls(tool("miss", "edit_file", new JSONObject().put("path","sum.txt")
+                        .put("old_text","value=0").put("new_text","value=2")),
+                        tool("claimed","mission_checkpoint",new JSONObject().put("stage","Готово").put("summary",claim)
+                                .put("next","").put("completed",1).put("total",1)));
+                case 3: return response("stop", new JSONObject().put("content", claim));
+                case 4:
+                    assertTrue(messages.toString().contains("Не подтверждены правки"));
+                    return response("stop", new JSONObject().put("content", claim));
+                default: throw new AssertionError("Неограниченный retry");
+            }
+        }).task(task, task.goal, true, KEY);
+        MissionStore.Mission saved = store.find(task.id);
+        assertEquals(4, turns[0]);
+        assertEquals("value=1",workspace.currentText("sum.txt"));
+        assertTrue(saved.changedFiles.isEmpty());
+        assertEquals(MissionStore.REVIEW,saved.status);
+        assertTrue(saved.result.contains("sum.txt"));
+        assertFalse(saved.result.contains(claim));
+        assertFalse(events.logs.contains(claim));
+    }
+
+    @Test public void successfulRepairOfSamePathClearsOnlyItsObservedFailure() throws Exception {
+        SafeWorkspace ws = new SafeWorkspace(temporary.newFolder());
+        ws.write("sum.txt","old");
+        MissionStore store = newStore();
+        MissionStore.Mission task = store.begin("Исправь", "ai_flex", "m");
+        int[] turns = {0};
+        new KentAgent(ws, tokenMeter(), store, new TestEvents(true), (m, k, ctx) -> {
+            switch (++turns[0]) {
+                case 1: return calls(tool("bad", "edit_file", new JSONObject().put("path","sum.txt")
+                        .put("old_text","missing").put("new_text","new")));
+                case 2: return response("stop", new JSONObject().put("content","Готово"));
+                case 3: return calls(tool("fixed","edit_file",new JSONObject().put("path","sum.txt")
+                        .put("old_text","old").put("new_text","new")));
+                default: return response("stop",new JSONObject().put("content","Содержимое обновлено"));
+            }
+        }).task(task,task.goal,true,KEY);
+        MissionStore.Mission saved = store.find(task.id);
+        assertEquals("new",ws.currentText("sum.txt"));
+        assertEquals(1,saved.correctedWriteFailures);
+        assertTrue(saved.changedFiles.contains("sum.txt"));
+        assertEquals("Содержимое обновлено",saved.result);
+    }
+
     private static JSONObject tool(String id, String name, JSONObject arguments) throws Exception {
         return new JSONObject().put("id", id).put("type", "function").put("function",
                 new JSONObject().put("name", name).put("arguments", arguments.toString()));
@@ -146,7 +263,7 @@ public class KentAgentTest {
         return new TokenMeter(ProviderAccountingTest.inMemoryPreferences());
     }
 
-    private static final class TestEvents implements KentAgent.Events {
+    private static class TestEvents implements KentAgent.Events {
         final boolean decision;
         int approvals;
         String preview;

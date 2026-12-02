@@ -74,6 +74,7 @@ public final class GitHubClientTest {
     @Test public void fileCommitUsesSingleAtomicExpectedHeadAndExactBytes() throws Exception {
         Script script = new Script(TOKEN);
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.branch("topic", HEAD);
         script.response("GET", ROOT + "/git/commits/" + HEAD,
                 new JSONObject().put("tree", new JSONObject().put("sha", TREE)));
@@ -91,6 +92,7 @@ public final class GitHubClientTest {
         script.done();
 
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.expect("POST", "/graphql", request -> {
             assertTrue(request.getString("query").contains("createCommitOnBranch"));
             JSONObject input = request.getJSONObject("variables").getJSONObject("input");
@@ -117,6 +119,7 @@ public final class GitHubClientTest {
         script.done();
 
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.branch("topic", HEAD);
         script.response("GET", ROOT + "/git/commits/" + HEAD,
                 new JSONObject().put("tree", new JSONObject().put("sha", TREE)));
@@ -302,6 +305,7 @@ public final class GitHubClientTest {
         Script script = new Script(TOKEN);
         GitHubClient client = script.client();
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.branch("topic", HEAD);
         script.response("GET", ROOT + "/git/commits/" + HEAD,
                 new JSONObject().put("tree", new JSONObject().put("sha", TREE)));
@@ -317,6 +321,7 @@ public final class GitHubClientTest {
         script.done();
 
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.expect("POST", "/graphql", request -> {
             JSONObject input = request.getJSONObject("variables").getJSONObject("input");
             assertEquals(HEAD, input.getString("expectedHeadOid"));
@@ -348,6 +353,7 @@ public final class GitHubClientTest {
         Script script = new Script(TOKEN);
         GitHubClient client = script.client();
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.branch("topic", HEAD);
         script.response("GET", ROOT + "/git/commits/" + HEAD,
                 new JSONObject().put("tree", new JSONObject().put("sha", TREE)));
@@ -360,6 +366,7 @@ public final class GitHubClientTest {
         assertTrue(change.preview.contains("+int newValue = 8;"));
         assertTrue(change.preview.length() < 1_000);
         script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
         script.expect("POST", "/graphql", request -> {
             JSONObject input = request.getJSONObject("variables").getJSONObject("input");
             JSONObject file = input.getJSONObject("fileChanges").getJSONArray("additions").getJSONObject(0);
@@ -382,6 +389,94 @@ public final class GitHubClientTest {
         script.failure("POST", ROOT + "/git/refs", 502);
         assertThrows(GitHubClient.AmbiguousWriteException.class, () -> client.apply(plan));
         assertThrows(IllegalStateException.class, () -> client.apply(plan));
+        script.done();
+    }
+
+    @Test public void raceAtCommitRejectsStalePreviewWithNoSecondWrite() throws Exception {
+        Script script = new Script(TOKEN);
+        GitHubClient client = script.client();
+        GitHubClient.Change draft = newTextCommit(script, client);
+        script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
+        // Another writer moves the branch between preview and the atomic server-side mutation.
+        script.expect("POST", "/graphql", request -> {
+            assertEquals(HEAD, request.getJSONObject("variables").getJSONObject("input").getString("expectedHeadOid"));
+            return new JSONObject().put("errors", new JSONArray().put(new JSONObject().put("type", "STALE_DATA"))).toString();
+        });
+        assertThrows(IOException.class, () -> client.apply(draft));
+        assertThrows(IllegalStateException.class, () -> client.apply(draft));
+        script.done();
+    }
+
+    @Test public void timeoutVerifiesCommitParentPathsAndBytesByReading() throws Exception {
+        Script script = new Script(TOKEN);
+        GitHubClient client = script.client();
+        GitHubClient.Change draft = newTextCommit(script, client);
+        script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
+        script.failure("POST", "/graphql", 502);
+        script.branch("topic", CREATED);
+        script.response("GET", ROOT + "/commits/" + CREATED + "?per_page=100", new JSONObject().put("sha", CREATED)
+                .put("commit", new JSONObject().put("message", "add note"))
+                .put("parents", new JSONArray().put(new JSONObject().put("sha", HEAD)))
+                .put("files", new JSONArray().put(new JSONObject().put("filename", "note.txt")
+                        .put("status", "added").put("sha", GitHubClient.blobId("hello".getBytes(StandardCharsets.UTF_8))))));
+        assertTrue(client.apply(draft).link.endsWith(CREATED));
+        script.done();
+    }
+
+    private static GitHubClient.Change newTextCommit(Script script, GitHubClient client) throws Exception {
+        script.response("GET", ROOT, defaultBranch());
+        script.workingBranch();
+        script.branch("topic", HEAD);
+        script.response("GET", ROOT + "/git/commits/" + HEAD, new JSONObject().put("tree", new JSONObject().put("sha", TREE)));
+        script.response("GET", ROOT + "/git/trees/" + TREE, new JSONObject().put("tree", new JSONArray()));
+        return client.prepareCommit(REPO, "topic", "add note", List.of(new GitHubClient.FileEdit("note.txt","hello","")), HEAD);
+    }
+
+    @Test public void rejectsProtectedTopicAndReadOnlyRepository() throws Exception {
+        Script script = new Script(TOKEN);
+        GitHubClient client = script.client();
+        script.response("GET", ROOT, defaultBranch());
+        script.response("GET", ROOT + "/branches/topic", new JSONObject().put("name", "topic").put("protected", true));
+        assertThrows(IOException.class, () -> client.openForEditing(REPO, "topic", "README.md"));
+        script.response("GET", ROOT, defaultBranch().put("permissions", new JSONObject().put("push", false)));
+        assertThrows(IOException.class, () -> client.openForEditing(REPO, "topic", "README.md"));
+        script.done();
+    }
+
+    @Test public void timeoutReadsExactPullReceiptWithoutAnotherPost() throws Exception {
+        Script script = new Script(TOKEN);
+        GitHubClient client = script.client();
+        enqueuePullReview(script);
+        GitHubClient.Change change = client.preparePullRequest(REPO, "topic", "main", "Title", "Body");
+        script.branch("topic", HEAD);
+        script.branch("main", BASE);
+        script.failure("POST", ROOT + "/pulls", 504);
+        JSONObject repo = new JSONObject().put("full_name", REPO);
+        JSONObject pr = new JSONObject().put("title", "Title").put("body", "Body").put("draft", true)
+                .put("number", 19).put("head", new JSONObject().put("sha", HEAD).put("ref", "topic").put("repo", repo))
+                .put("base", new JSONObject().put("sha", BASE).put("ref", "main").put("repo", repo));
+        script.expect("GET", ROOT + "/pulls?state=all&per_page=30&head=kent%3Atopic&base=main",
+                ignored -> new JSONArray().put(pr).toString());
+        assertTrue(client.apply(change).link.endsWith("/pull/19"));
+        assertThrows(IllegalStateException.class, () -> client.apply(change));
+        script.done();
+    }
+
+    @Test public void workflowArtifactStatusUsesExactRun() throws Exception {
+        Script script = new Script("");
+        script.response("GET", ROOT + "/actions/runs/10", new JSONObject().put("id",10).put("head_sha", HEAD)
+                .put("status","completed").put("conclusion","success"));
+        script.response("GET", ROOT + "/actions/runs/10/artifacts?per_page=20&page=1",
+                new JSONObject().put("artifacts", new JSONArray()
+                        .put(new JSONObject().put("id",22).put("name","preview").put("size_in_bytes",50).put("expired",false))
+                        .put(new JSONObject().put("id",23).put("name","old").put("size_in_bytes",90).put("expired",true))));
+        String output = script.client().workflowStatus(REPO, "", "", 10, 1).text;
+        assertTrue(output.contains(HEAD));
+        assertTrue(output.contains("/actions/runs/10/artifacts/22"));
+        assertFalse(output.contains("/artifacts/23"));
+        assertTrue(output.contains("срок хранения истёк"));
         script.done();
     }
 
@@ -456,6 +551,10 @@ public final class GitHubClientTest {
 
         void response(String method, String path, JSONObject body) {
             expect(method, path, ignored -> body.toString());
+        }
+
+        void workingBranch() throws Exception {
+            response("GET", ROOT + "/branches/topic", new JSONObject().put("name", "topic").put("protected", false));
         }
 
         void branch(String branch, String sha) throws Exception {

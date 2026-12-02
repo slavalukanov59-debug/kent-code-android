@@ -49,6 +49,7 @@ public final class ProjectsActivity extends Activity {
     static final String EXTRA_ANALYZE = "ai.kent.code.project_analyze";
     private static final int OPEN_ZIP = 810;
     private static final int SAVE_ZIP = 811;
+    private static final int OPEN_FILES = 812;
     private static final int PAGE_CHARS = 16_384;
     private static final ExecutorService IMPORT_CLEANUP = Executors.newSingleThreadExecutor();
 
@@ -60,6 +61,7 @@ public final class ProjectsActivity extends Activity {
     private WorkspaceExportSession export;
     private ProjectService.PreparedImport staged;
     private Uri pendingZip;
+    private ArrayList<Uri> pendingDocuments = new ArrayList<>();
     private LinearLayout screen;
     private TextView status;
     private ListView files;
@@ -160,6 +162,7 @@ public final class ProjectsActivity extends Activity {
         state.putInt("sourceX", sourceX);
         state.putInt("sourceY", sourceY);
         state.putString("sourceRevision", sourceRevision);
+        state.putParcelableArrayList("pendingDocuments", pendingDocuments);
         if (pendingZip != null) state.putString("pendingZip", pendingZip.toString());
         long[] history = new long[sourceHistory.size()];
         for (int i = 0; i < history.length; i++) history[i] = sourceHistory.get(i);
@@ -180,6 +183,8 @@ public final class ProjectsActivity extends Activity {
         sourceX = state.getInt("sourceX");
         sourceY = state.getInt("sourceY");
         sourceRevision = state.getString("sourceRevision");
+        ArrayList<Uri> docs = state.getParcelableArrayList("pendingDocuments");
+        if (docs != null) pendingDocuments = docs;
         String zip = state.getString("pendingZip");
         if (zip != null) pendingZip = Uri.parse(zip);
         long[] history = state.getLongArray("sourceHistory");
@@ -248,6 +253,13 @@ public final class ProjectsActivity extends Activity {
             add(actions, "В корзину", false, () -> reviewDelete(target));
         }
         screen.addView(actions);
+        if (!target.isEmpty()) {
+            LinearLayout history = row();
+            add(history, "История правок", false, () -> showHistory(target));
+            add(history, "Заметки", false, () -> ProjectNotes.edit(this, secrets, target));
+            add(history, "Права агента", false, () -> projectPermissions(target));
+            screen.addView(history);
+        }
         makeStatus();
         files = list();
         screen.addView(files, weighted());
@@ -267,6 +279,117 @@ public final class ProjectsActivity extends Activity {
                 files.setSelectionFromTop(Math.min(position.item, entries.size() - 1), position.top);
             }
         });
+    }
+
+    private void projectPermissions(String target) {
+        ProjectPermissions policy = new ProjectPermissions(this);
+        boolean granted = policy.editsAllowed(target);
+        String explanation = granted ? "Агенту разрешены обратимые изменения в этом проекте. Вы можете отозвать разрешение."
+                : "Разрешите агенту изменять проверенные версии текстовых файлов в этом проекте. Изменения будут сохраняться в истории.";
+        new AlertDialog.Builder(this).setTitle("Права агента · " + target).setMessage(explanation +
+                        "\n\nРазрешение действует для текущих и будущих задач до отзыва.")
+                .setNegativeButton("Закрыть", null).setPositiveButton(granted ? "Отозвать" : "Разрешить", (d, w) ->
+                        work("Сохранение…", () -> {
+                            policy.setEditsAllowed(target, !granted);
+                            return !granted;
+                        }, allowed -> message(allowed ? "Обратимые правки разрешены." : "Разрешение отозвано."))).show();
+    }
+
+    private void showHistory(String project) {
+        work("Чтение истории…", () -> projects.history.list(project), points -> {
+            if (points.isEmpty()) {
+                message("История пуста. Здесь появятся обратимые правки агента в этом проекте.");
+                return;
+            }
+            String[] labels = new String[points.size()];
+            for (int i = 0; i < labels.length; i++) {
+                ProjectHistory.Point point = points.get(i);
+                String state = switch (point.state()) {
+                    case "restored" -> " · восстановлено";
+                    case "restoring", "interrupted" -> " · прервано";
+                    default -> "";
+                };
+                labels[i] = point.label() + state + "\n" + DateUtils.getRelativeTimeSpanString(point.created()) +
+                        " · файлов " + point.files();
+            }
+            new AlertDialog.Builder(this).setTitle("История · " + project).setItems(labels, (d, i) ->
+                    historyDiff(project, points.get(i).id(), "")).setNegativeButton("Закрыть", null).show();
+        });
+    }
+
+    private void historyDiff(String project, String id, String path) {
+        if (!path.isEmpty()) {
+            historyFilePage(project, id, path, false, 0, "");
+            return;
+        }
+        work("Проверка версий…", () -> projects.history.review(project, id, path, secrets.exportSecrets()), review -> {
+            TextView detail = label(review.diff().isEmpty() ? "Сохранённых изменений нет." : SensitiveData.redact(review.diff()),
+                    13, MainActivity.WHITE);
+            detail.setTextIsSelectable(true);
+            detail.setTypeface(Typeface.MONOSPACE);
+            detail.setPadding(dp(16), dp(10), dp(16), dp(10));
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(detail);
+            AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(path.isEmpty() ? review.point().label() : path)
+                    .setView(scroll).setNegativeButton("Закрыть", null);
+            if (path.isEmpty()) {
+                dialog.setNeutralButton("Файлы", (d, w) ->
+                        work("Список файлов…", () -> projects.history.paths(project, id), items ->
+                                new AlertDialog.Builder(this).setTitle("Изменения точки")
+                                        .setItems(items.toArray(new String[0]), (dlg, which) -> historyDiff(project, id, items.get(which)))
+                                        .setNegativeButton("Закрыть", null).show()));
+                dialog.setPositiveButton("Действия", (d, w) -> pointActions(project, review));
+            }
+            dialog.show();
+        });
+    }
+
+    private void historyFilePage(String project, String id, String path, boolean live, int offset, String version) {
+        final int pageSize = 12_000;
+        work("Чтение diff…", () -> projects.history.fileDiff(project, id, path, live, offset, pageSize,
+                version, secrets.exportSecrets()), result -> {
+            WorkDiff.Page page = result.page();
+            String body = page.text().isEmpty() ? "Изменений нет." : page.text();
+            TextView detail = label(body, 13, MainActivity.WHITE);
+            detail.setTypeface(Typeface.MONOSPACE);
+            detail.setTextIsSelectable(true);
+            detail.setPadding(dp(14), dp(8), dp(14), dp(8));
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(detail);
+            AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(path +
+                            (live ? " · текущая версия" : " · сохранённая правка")).setView(scroll)
+                    .setNegativeButton("Закрыть", null);
+            if (page.more()) dialog.setPositiveButton("Далее", (d, w) -> historyFilePage(project, id, path, live,
+                    page.nextOffset(), result.revision()));
+            if (offset > 0) dialog.setNeutralButton("Назад", (d, w) -> historyFilePage(project, id, path, live,
+                    Math.max(0, offset - pageSize), result.revision()));
+            else dialog.setNeutralButton(live ? "Правка" : "Сравнить с текущим", (d, w) ->
+                    historyFilePage(project, id, path, !live, 0, ""));
+            dialog.show();
+        });
+    }
+
+    private void pointActions(String project, ProjectHistory.Review review) {
+        String id = review.point().id();
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(review.point().label())
+                .setMessage(review.conflict() ? "Файлы изменились после записи. Сравните текущую версию в diff."
+                        : "Восстановление вернёт файлы к исходным версиям этой точки.")
+                .setNegativeButton("Назад", (d, w) -> historyDiff(project, id, ""));
+        if (!review.conflict() && !"restored".equals(review.point().state()) && review.point().files() > 0) {
+            dialog.setPositiveButton("Восстановить файлы", (d, w) -> work("Восстановление…", () -> {
+                projects.history.restore(project, id, review.revision());
+                return id;
+            }, ignored -> showDirectory(project)));
+        }
+        dialog.setNeutralButton("Удалить точку", (d, w) ->
+                new AlertDialog.Builder(this).setTitle("Удалить историю этой точки?")
+                        .setMessage("Файлы проекта сохранятся. Вы потеряете возможность отката по этой точке.")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dlg, which) ->
+                                work("Удаление точки…", () -> {
+                                    projects.history.discard(project, id, review.revision());
+                                    return id;
+                                }, ignored -> showDirectory(project))).show());
+        dialog.show();
     }
 
     private void rememberFolder() {
@@ -398,12 +521,20 @@ public final class ProjectsActivity extends Activity {
 
     private void chooseImport() {
         new AlertDialog.Builder(this).setTitle("Импорт проекта")
-                .setItems(new String[]{"ZIP с устройства", "Репозиторий GitHub"}, (dialog, position) -> {
+                .setItems(new String[]{"ZIP с устройства", "Выбранные файлы", "Репозиторий GitHub"}, (dialog, position) -> {
                     if (position == 0) openZipPicker();
+                    else if (position == 1) openFilesPicker();
                     else prompt("Репозиторий GitHub", "Владелец/репозиторий или ссылка", "", "Показать ветки",
                             repository -> showBranches(repository, 1));
                 })
                 .setNegativeButton("Отмена", null).show();
+    }
+
+    private void openFilesPicker() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try { startActivityForResult(pick, OPEN_FILES); }
+        catch (ActivityNotFoundException failure) { message("Выбор документов недоступен на устройстве."); }
     }
 
     private void openZipPicker() {
@@ -424,6 +555,18 @@ public final class ProjectsActivity extends Activity {
             if (result == RESULT_OK && uri != null) export.saveTo(uri);
             else export.cancelPicker(result == RESULT_OK ? "Система не вернула документ." : null);
         }
+        if (request == OPEN_FILES && result == RESULT_OK && data != null && projects != null) {
+            pendingDocuments.clear();
+            android.content.ClipData items = data.getClipData();
+            if (items != null && items.getItemCount() > 256) { message("Выберите до 256 документов."); return; }
+            if (items != null) {
+                for (int i = 0; i < items.getItemCount(); i++) {
+                    Uri item = items.getItemAt(i).getUri();
+                    if (item != null && !pendingDocuments.contains(item)) pendingDocuments.add(item);
+                }
+            } else if (uri != null) pendingDocuments.add(uri);
+            startPendingImport();
+        }
         if (request == OPEN_ZIP && result == RESULT_OK && uri != null && projects != null) {
             pendingZip = uri;
             startPendingImport();
@@ -431,11 +574,31 @@ public final class ProjectsActivity extends Activity {
     }
 
     private void startPendingImport() {
-        if (pendingZip == null || busy || isFinishing() || isDestroyed()) return;
+        if (busy || isFinishing() || isDestroyed()) return;
+        if (!pendingDocuments.isEmpty()) {
+            List<Uri> chosen = new ArrayList<>(pendingDocuments);
+            work("Копирование документов…", () -> {
+                List<ProjectImporter.Document> files = new ArrayList<>();
+                for (Uri item : chosen) {
+                    if (!"content".equals(item.getScheme())) throw new IOException("Требуется документ из системного окна Android");
+                    String name = displayName(item, "document-" + (files.size() + 1));
+                    files.add(new ProjectImporter.Document(name, () -> getContentResolver().openInputStream(item)));
+                }
+                return projects.prepareDocuments(files);
+            }, preview -> {
+                pendingDocuments.clear();
+                showImport(preview, "import", false);
+            }, error -> {
+                pendingDocuments.clear();
+                message("Импорт документов не завершён. Проверьте доступ к источнику. " + SensitiveData.redact(error));
+            });
+            return;
+        }
+        if (pendingZip == null) return;
         Uri uri = pendingZip;
         pendingZip = null;
         work("Проверка ZIP…", () -> {
-            String suggestion = suggestProject(displayName(uri));
+            String suggestion = suggestProject(displayName(uri, "project.zip"));
             try (InputStream input = getContentResolver().openInputStream(uri)) {
                 if (input == null) throw new IOException("Не удалось открыть ZIP.");
                 return new ZipPreview(projects.prepareZip(input, ""), suggestion);
@@ -571,14 +734,14 @@ public final class ProjectsActivity extends Activity {
         catch (IOException e) { android.util.Log.w("KentProjects", "Не удалось очистить временный импорт", e); }
     }
 
-    private String displayName(Uri uri) {
+    private String displayName(Uri uri, String fallback) {
         try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
                 null, null, null)) {
             if (cursor != null && cursor.moveToFirst() && cursor.getString(0) != null) return cursor.getString(0);
         } catch (RuntimeException e) {
             android.util.Log.w("KentProjects", "Имя документа недоступно");
         }
-        return "project.zip";
+        return fallback;
     }
 
     private static String suggestProject(String name) {
@@ -592,7 +755,7 @@ public final class ProjectsActivity extends Activity {
         switch (export.phase()) {
             case PREPARING -> message("Подготовка ZIP…");
             case SAVING -> message("Сохранение и проверка ZIP…");
-            case READY -> {
+            case READY -> export.review(this, () -> {
                 Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                         .setType("application/zip").putExtra(Intent.EXTRA_TITLE, export.openPicker());
                 try {
@@ -600,7 +763,7 @@ public final class ProjectsActivity extends Activity {
                 } catch (ActivityNotFoundException e) {
                     export.cancelPicker("Сохранение документов недоступно на устройстве.");
                 }
-            }
+            });
             case IDLE -> {
                 WorkspaceExportSession.Result result = export.result();
                 if (result == null) { if (!busy) message(""); return; }

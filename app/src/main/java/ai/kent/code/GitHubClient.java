@@ -19,6 +19,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -233,6 +234,19 @@ public final class GitHubClient {
         }
     }
 
+    // Panel and agent may own different clients. Serialize approved remote writes within the process.
+    private static final Object WRITE_LOCK = new Object();
+    private final Map<String, CachedRead> reads = new LinkedHashMap<>();
+    private static final class CachedRead {
+        final String etag;
+        final String body;
+        CachedRead(String etag, String body) { this.etag = etag; this.body = body; }
+    }
+
+    private String[] privateValues = new String[0];
+
+    void protectCredentials(String[] values) { privateValues = values.clone(); }
+
     private final String token;
     private final Transport transport;
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -257,6 +271,18 @@ public final class GitHubClient {
     public static void validateToken(String token) {
         if (token == null || !token.matches("(github_pat_|gh[opstu]_)[A-Za-z0-9_]{16,300}"))
             throw new IllegalArgumentException("Вставьте personal access token GitHub.");
+    }
+
+    GitHubScope resolveScope(String repository, String ref) throws Exception {
+        String repo = repository(repository);
+        String selected = selectedRef(ref);
+        String id = java.util.UUID.randomUUID().toString();
+        if (selected.isEmpty()) {
+            JSONObject metadata = object(repoRoute(repo));
+            if (!repo.equalsIgnoreCase(metadata.getString("full_name"))) throw new IOException("GitHub вернул другой репозиторий.");
+            return new GitHubScope(repo, "", "", id);
+        }
+        return new GitHubScope(repo, selected, objectId(commit(repo, selected), "sha"), id);
     }
 
     public Result contents(String repository, String ref, String path) throws Exception {
@@ -414,7 +440,7 @@ public final class GitHubClient {
         int end = offset;
         while (end < rows.length() && end - offset < limit) {
             TreeEntry row = new TreeEntry(rows.getJSONObject(end), relative.isEmpty() ? "" : relative + "/");
-            String line = row.type + " · " + visible(row.path) + (row.size < 0 ? "" : " · " + row.size + " B") + "\n";
+            String line = ("160000".equals(row.mode) ? "submodule (не импортируется)" : row.type) + " · " + visible(row.path) + (row.size < 0 ? "" : " · " + row.size + " B") + "\n";
             if (text.length() + line.length() > 4_300 && end > offset) break;
             text.append(line);
             end++;
@@ -544,18 +570,43 @@ public final class GitHubClient {
     }
 
     private String redactSource(String source, String apiKey) {
-        return SensitiveData.redact(SensitiveData.redact(source, token), apiKey);
+        String cleaned = SensitiveData.redact(SensitiveData.redact(source, apiKey), token);
+        for (String value : privateValues) {
+            if (value != null && !value.isEmpty()) cleaned = cleaned.replace(value, "[секрет скрыт]");
+        }
+        return cleaned;
     }
 
     Result workflowStatus(String repository, String branch, String headSha, long runId, int page) throws Exception {
+        return workflowStatus(repository, branch, headSha, runId, page, "");
+    }
+
+    Result workflowStatus(String repository, String branch, String headSha, long runId, int page, String allowedSha) throws Exception {
         String repo = repository(repository);
         String route = repoRoute(repo) + "/actions/runs";
         if (runId < 0) throw new IllegalArgumentException("Укажите положительный run_id.");
         if (runId > 0) {
             if (!branch.isEmpty() || !headSha.isEmpty())
                 throw new IllegalArgumentException("Для run_id не нужны фильтры ветки или SHA.");
-            return new Result("Запуск GitHub Actions", workflowLine(object(route + "/" + runId)),
-                    repositoryUrl(repo) + "/actions/runs/" + runId);
+            JSONObject run = object(route + "/" + runId);
+            if (!allowedSha.isEmpty() && !allowedSha.equals(run.getString("head_sha")))
+                throw new IOException("Этот запуск относится к другому SHA.");
+            if (run.getLong("id") != runId) throw new IOException("GitHub вернул другой запуск Actions.");
+            String link = repositoryUrl(repo) + "/actions/runs/" + runId;
+            JSONObject artifacts = object(route + "/" + runId + "/artifacts" + pageQuery(page));
+            JSONArray rows = artifacts.getJSONArray("artifacts");
+            StringBuilder output = new StringBuilder(workflowLine(run)).append(pageHeader(page, rows.length()));
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject artifact = rows.getJSONObject(i);
+                long id = artifact.getLong("id");
+                if (id <= 0) throw new IOException("GitHub вернул некорректный ID артефакта.");
+                output.append(visible(artifact.getString("name"))).append(" · ")
+                        .append(artifact.getLong("size_in_bytes")).append(" байт · ");
+                if (artifact.getBoolean("expired")) output.append("срок хранения истёк");
+                else output.append(link).append("/artifacts/").append(id);
+                output.append('\n');
+            }
+            return new Result("Запуск GitHub Actions", output.toString(), link);
         }
         String selected = selectedRef(branch);
         if (!headSha.isEmpty()) requireObjectId(headSha);
@@ -563,7 +614,11 @@ public final class GitHubClient {
                 + (headSha.isEmpty() ? "" : "&head_sha=" + headSha));
         JSONArray rows = result.getJSONArray("workflow_runs");
         StringBuilder text = pageHeader(page, rows.length());
-        for (int i = 0; i < rows.length(); i++) text.append(workflowLine(rows.getJSONObject(i)));
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject run = rows.getJSONObject(i);
+            if (headSha.isEmpty() || headSha.equals(run.optString("head_sha")))
+                text.append(workflowLine(run));
+        }
         return new Result("GitHub Actions · " + repo, text.toString(), repositoryUrl(repo) + "/actions");
     }
 
@@ -685,6 +740,7 @@ public final class GitHubClient {
         String repo = repository(repository);
         String target = branch(targetBranch);
         String relative = filePath(path, false);
+        requireAgentSource(relative);
         requireWorkingBranch(repo, target);
         String head = branchHead(repo, target);
         return new WorkingFile(repo, target, head, relative, originalFile(repo, head, relative));
@@ -702,6 +758,11 @@ public final class GitHubClient {
     }
 
     Change prepareCommit(String repository, String targetBranch, String message, List<FileEdit> edits) throws Exception {
+        return prepareCommit(repository, targetBranch, message, edits, "");
+    }
+
+    Change prepareCommit(String repository, String targetBranch, String message, List<FileEdit> edits,
+                         String sourceSha) throws Exception {
         requireToken();
         String repo = repository(repository);
         String target = branch(targetBranch);
@@ -723,6 +784,10 @@ public final class GitHubClient {
         }
         requireWorkingBranch(repo, target);
         String head = branchHead(repo, target);
+        if (!sourceSha.isEmpty()) {
+            requireObjectId(sourceSha);
+            if (!sourceSha.equals(head)) throw new IOException("Рабочая копия отстаёт от HEAD. Обновите diff перед записью.");
+        }
         String root = commitTree(repo, head);
         Map<String, JSONArray> cache = new HashMap<>();
         StringBuilder preview = new StringBuilder();
@@ -750,6 +815,7 @@ public final class GitHubClient {
     private String reviewFile(FileEdit edit, String before, int maxFileBytes) throws Exception {
         rejectCredential(edit.path);
         rejectCredential(edit.reason);
+        if (before != null) rejectCredential(before);
         if (edit.content != null) checkReplacement(edit.content, maxFileBytes);
         String diff = visible(WorkDiff.between(edit.path, before, edit.content));
         if (diff.isEmpty()) throw new IOException("Текст файла не изменился: " + edit.path);
@@ -792,12 +858,90 @@ public final class GitHubClient {
     }
 
     /** Each applied plan is one-time, including after an ambiguous network error. */
-    public Result apply(Change change) throws Exception {
+    interface WriteCheck { void verify() throws IOException; }
+
+    public Result apply(Change change) throws Exception { return apply(change, () -> {}); }
+
+    Result apply(Change change, WriteCheck check) throws Exception {
         requireToken();
         if (change == null || !change.submitted.compareAndSet(false, true))
             throw new IllegalStateException("Создайте новое превью для этой операции.");
+        synchronized (WRITE_LOCK) {
+            checkActive();
+            try {
+                return submitChange(change, check);
+            } catch (AmbiguousWriteException | org.json.JSONException uncertain) {
+                try {
+                    check.verify();
+                    Result found = reconcile(change);
+                    if (found != null) return found;
+                } catch (Exception readFailure) {
+                    uncertain.addSuppressed(readFailure);
+                }
+                throw new AmbiguousWriteException(uncertain);
+            }
+        }
+    }
+
+    // Only read after an uncertain submission. A later branch movement can prevent proof.
+    private Result reconcile(Change change) throws Exception {
+        if (change instanceof CommitChange) {
+            CommitChange expected = (CommitChange) change;
+            String tip = branchHead(expected.repo, expected.branch);
+            if (expected.head.equals(tip) || expected.files.size() >= 100) return null;
+            JSONObject candidate = object(repoRoute(expected.repo) + "/commits/" + tip + "?per_page=100");
+            JSONArray parents = candidate.getJSONArray("parents");
+            JSONArray files = candidate.getJSONArray("files");
+            if (!tip.equals(candidate.getString("sha")) || parents.length() != 1
+                    || !expected.head.equals(parents.getJSONObject(0).getString("sha"))
+                    || !expected.message.equals(candidate.getJSONObject("commit").getString("message"))
+                    || expected.files.size() != files.length()) return null;
+            Map<String, JSONObject> byPath = new HashMap<>();
+            for (int i = 0; i < files.length(); i++) {
+                JSONObject file = files.getJSONObject(i);
+                byPath.put(file.getString("filename"), file);
+            }
+            for (FileEdit edit : expected.files) {
+                JSONObject file = byPath.get(edit.path);
+                if (file == null) return null;
+                String status = file.getString("status");
+                if (edit.content == null) {
+                    if (!"removed".equals(status)) return null;
+                } else if (!("added".equals(status) || "modified".equals(status))
+                        || !blobId(edit.content.getBytes(StandardCharsets.UTF_8)).equals(file.getString("sha"))) {
+                    return null;
+                }
+            }
+            return new Result("Подтверждён совпадающий коммит", tip, repositoryUrl(expected.repo) + "/commit/" + tip);
+        }
+        if (change instanceof PullChange) {
+            PullChange pr = (PullChange) change;
+            String owner = pr.repo.substring(0, pr.repo.indexOf('/'));
+            JSONArray pulls = new JSONArray(get(repoRoute(pr.repo) + "/pulls?state=all&per_page=30&head="
+                    + segment(owner + ":" + pr.branch) + "&base=" + segment(pr.base)));
+            for (int i = 0; i < pulls.length(); i++) {
+                JSONObject row = pulls.getJSONObject(i);
+                if (row.optBoolean("draft") && row.getInt("number") > 0
+                        && pr.subject.equals(row.getString("title"))
+                        && pr.body.equals(row.isNull("body") ? "" : row.getString("body"))
+                        && matchesRef(row.getJSONObject("head"), pr.repo, pr.branch, pr.head)
+                        && matchesRef(row.getJSONObject("base"), pr.repo, pr.base, pr.baseHead))
+                    return new Result("Найден совпадающий черновик PR #" + row.getInt("number"),
+                            pr.subject, repositoryUrl(pr.repo) + "/pull/" + row.getInt("number"));
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesRef(JSONObject ref, String repo, String branch, String sha) throws Exception {
+        return branch.equals(ref.getString("ref")) && sha.equals(ref.getString("sha"))
+                && repo.equalsIgnoreCase(ref.getJSONObject("repo").getString("full_name"));
+    }
+
+    private Result submitChange(Change change, WriteCheck check) throws Exception {
         if (change instanceof BranchChange) {
             String expectedRef = "refs/heads/" + change.branch;
+            check.verify();
             JSONObject result = post(repoRoute(change.repo) + "/git/refs", new JSONObject()
                     .put("ref", expectedRef).put("sha", change.head));
             if (!expectedRef.equals(result.optString("ref")) || !change.head.equals(receiptId(result.optJSONObject("object"), "sha")))
@@ -826,11 +970,17 @@ public final class GitHubClient {
             JSONObject input = new JSONObject().put("branch", branch).put("expectedHeadOid", commit.head)
                     .put("message", new JSONObject().put("headline", commit.message))
                     .put("fileChanges", fileChanges);
+            check.verify();
             JSONObject result = post("/graphql", new JSONObject().put("query", COMMIT_MUTATION)
                     .put("variables", new JSONObject().put("input", input)));
             JSONArray errors = result.optJSONArray("errors");
-            if (errors != null && errors.length() > 0)
-                throw new IOException("GitHub отклонил коммит. Проверьте права токена и текущее состояние ветки, затем подготовьте новое превью.");
+            if (errors != null && errors.length() > 0) {
+                JSONObject first = errors.optJSONObject(0);
+                String type = first == null ? "" : first.optString("type");
+                if ("STALE_DATA".equals(type) || "UNPROCESSABLE".equals(type) || "FORBIDDEN".equals(type))
+                    throw new IOException("GitHub отклонил коммит. Проверьте права и HEAD ветки. Подготовьте новый diff.");
+                throw new AmbiguousWriteException(new IOException("GitHub вернул ошибку выполнения операции."));
+            }
             String sha = receiptId(result.getJSONObject("data").getJSONObject("createCommitOnBranch")
                     .getJSONObject("commit"), "oid");
             return new Result("Коммит создан", sha + "\n" + paths, repositoryUrl(commit.repo) + "/commit/" + sha);
@@ -838,10 +988,12 @@ public final class GitHubClient {
         PullChange pr = (PullChange) change;
         if (!pr.head.equals(branchHead(pr.repo, pr.branch)) || !pr.baseHead.equals(branchHead(pr.repo, pr.base)))
             throw new IOException("Ветка изменилась после превью. Снова подготовьте PR.");
+        check.verify();
         JSONObject result = post(repoRoute(pr.repo) + "/pulls", new JSONObject()
                 .put("head", pr.branch).put("base", pr.base).put("title", pr.subject).put("body", pr.body)
                 .put("draft", true));
         int number = result.getInt("number");
+        if (number <= 0) throw new AmbiguousWriteException(new IOException("Нет номера созданного PR."));
         boolean sameHeads = pr.head.equals(receiptId(result.optJSONObject("head"), "sha"))
                 && pr.baseHead.equals(receiptId(result.optJSONObject("base"), "sha"));
         return new Result("Черновик PR #" + number, pr.subject + (sameHeads ? "" :
@@ -965,6 +1117,9 @@ public final class GitHubClient {
         try {
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
             requireText(text);
+            if (text.startsWith("version https://git-lfs.github.com/spec/v1\n")
+                    || text.startsWith("version https://git-lfs.github.com/spec/v1\r\n"))
+                throw new IOException("Это указатель Git LFS. Для содержимого нужен отдельный клиент LFS.");
             return text;
         } catch (CharacterCodingException | IllegalArgumentException invalid) {
             throw new IOException("Файл не является обычным текстом UTF-8.");
@@ -1034,7 +1189,14 @@ public final class GitHubClient {
     }
 
     private void requireWorkingBranch(String repo, String branch) throws Exception {
-        rejectProtectedBranch(branch, defaultBranch(repo));
+        JSONObject metadata = object(repoRoute(repo));
+        rejectProtectedBranch(branch, branch(metadata.getString("default_branch")));
+        JSONObject rights = metadata.optJSONObject("permissions");
+        if (rights != null && !rights.optBoolean("push"))
+            throw new IOException("Для коммита нужен доступ к записи содержимого репозитория (Contents: write).");
+        JSONObject info = object(repoRoute(repo) + "/branches/" + segment(branch));
+        if (!branch.equals(info.getString("name")) || info.getBoolean("protected"))
+            throw new IOException("GitHub сообщает о защищённой или другой ветке. Создайте рабочую ветку.");
     }
 
     private static void rejectProtectedBranch(String target, String defaultBranch) {
@@ -1047,11 +1209,11 @@ public final class GitHubClient {
     }
 
     private void rejectCredential(String value) {
-        if (value.contains(token))
+        if ((!token.isEmpty() && value.contains(token)) || SensitiveData.containsCredential(value, privateValues))
             throw new IllegalArgumentException("Изменение содержит сохранённый токен GitHub.");
     }
 
-    private static String repository(String input) {
+    static String repository(String input) {
         String repo = input == null ? "" : input.trim();
         if (repo.startsWith("https://github.com/")) {
             repo = repo.substring("https://github.com/".length());
@@ -1198,6 +1360,11 @@ public final class GitHubClient {
             connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
             connection.setRequestProperty("User-Agent", "KENT-CODE-Android");
             if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
+            CachedRead cached = null;
+            if ("GET".equals(method)) {
+                synchronized (reads) { cached = reads.get(path); }
+                if (cached != null) connection.setRequestProperty("If-None-Match", cached.etag);
+            }
             if (body != null) {
                 byte[] request = body.toString().getBytes(StandardCharsets.UTF_8);
                 connection.setDoOutput(true);
@@ -1206,6 +1373,7 @@ public final class GitHubClient {
                 try (java.io.OutputStream out = connection.getOutputStream()) { out.write(request); }
             }
             int code = connection.getResponseCode();
+            if (code == 304 && cached != null) return cached.body;
             if (code < 200 || code >= 300) throw httpError(code, connection.getHeaderField("X-RateLimit-Remaining"),
                     connection.getHeaderField("X-RateLimit-Reset"), connection.getHeaderField("Retry-After"));
             try (InputStream input = connection.getInputStream();
@@ -1218,7 +1386,15 @@ public final class GitHubClient {
                         throw new ResponseTooLargeException();
                     output.write(buffer, 0, size);
                 }
-                return new String(output.toByteArray(), StandardCharsets.UTF_8);
+                String result = new String(output.toByteArray(), StandardCharsets.UTF_8);
+                String etag = connection.getHeaderField("ETag");
+                if ("GET".equals(method) && etag != null && output.size() <= 65536) {
+                    synchronized (reads) {
+                        if (reads.size() >= 8) reads.remove(reads.keySet().iterator().next());
+                        reads.put(path, new CachedRead(etag, result));
+                    }
+                }
+                return result;
             }
         } finally {
             inFlight.compareAndSet(connection, null);
