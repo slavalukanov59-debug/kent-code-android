@@ -23,7 +23,7 @@ android {
         applicationId 'ai.kent.code'
         minSdk 26
         targetSdk 35
-        versionCode 19
+        versionCode 20
         versionName '0.10.0-preview'
     }
     sourceSets.main.assets.srcDir labAssets

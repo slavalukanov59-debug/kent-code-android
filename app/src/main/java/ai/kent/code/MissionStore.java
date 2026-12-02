@@ -353,6 +353,9 @@ public final class MissionStore {
             Mission copy;
             try { copy = new Mission(toJson(false)); }
             catch (JSONException invalid) { throw new IllegalStateException("Не удалось прочитать состояние задачи", invalid); }
+            // These snapshots also reach launch/resume validation. Preserve the saved account
+            // binding without exposing protocol history or changing sanitized exports.
+            copy.routeBinding = routeBinding;
             if (startedAt > 0) copy.elapsedMillis += Math.max(0, System.currentTimeMillis() - startedAt);
             return copy;
         }
