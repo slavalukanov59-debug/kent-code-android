@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       stable_signing:
-        description: Sign the tested APK with the provisioned permanent Android key
+        description: Sign the tested RED APK with its provisioned permanent key
+        type: boolean
+        default: false
+      stable_preview_signing:
+        description: Sign the tested Preview APK with its provisioned permanent key
         type: boolean
         default: false
 
@@ -75,7 +79,7 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes) >/dev/null
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Run Android unit tests, lint and compile APK
-        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assemblePreview
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:lintPreview :app:assembleDebug :app:assemblePreview
       - name: Prepare APK and checksum
         shell: bash
         run: |
@@ -152,13 +156,16 @@ jobs:
       # This job does not check out or execute the source tree with signing credentials.
       - name: Sign APK and verify its certificate
         env:
+          APK: KENT-CODE-debug.apk
+          SIGNED_APK: KENT-CODE-stable-debug.apk
+          EXPECTED_PACKAGE: ai.kent.code.red
           KENT_ANDROID_KEYSTORE_BASE64: ${{ secrets.KENT_ANDROID_KEYSTORE_BASE64 }}
           KENT_ANDROID_KEY_ALIAS: ${{ secrets.KENT_ANDROID_KEY_ALIAS }}
           KENT_ANDROID_STORE_PASSWORD: ${{ secrets.KENT_ANDROID_STORE_PASSWORD }}
           KENT_ANDROID_KEY_PASSWORD: ${{ secrets.KENT_ANDROID_KEY_PASSWORD }}
           KENT_ANDROID_CERT_SHA256: ${{ secrets.KENT_ANDROID_CERT_SHA256 }}
         shell: bash
-        run: |
+        run: &sign_apk |
           set -euo pipefail
           umask 077
           if [ -z "$KENT_ANDROID_KEYSTORE_BASE64" ] || [ -z "$KENT_ANDROID_KEY_ALIAS" ] ||
@@ -172,25 +179,31 @@ jobs:
             exit 1
           fi
           test "$(cat source-commit.txt)" = "$GITHUB_SHA"
-          sha256sum --check KENT-CODE-debug.apk.sha256
+          sha256sum --check "$APK.sha256"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          AAPT2="$SDK_ROOT/build-tools/35.0.0/aapt2"
           SIGNING_DIR="$(mktemp -d)"
           trap 'rm -rf -- "$SIGNING_DIR"' EXIT
           printf '%s' "$KENT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$SIGNING_DIR/android.jks"
           unset KENT_ANDROID_KEYSTORE_BASE64
           "$APKSIGNER" sign --ks "$SIGNING_DIR/android.jks" --ks-key-alias "$KENT_ANDROID_KEY_ALIAS" \
             --ks-pass env:KENT_ANDROID_STORE_PASSWORD --key-pass env:KENT_ANDROID_KEY_PASSWORD \
-            --out "$SIGNING_DIR/signed.apk" KENT-CODE-debug.apk
+            --out "$SIGNING_DIR/signed.apk" "$APK"
           "$APKSIGNER" verify --print-certs "$SIGNING_DIR/signed.apk" > "$SIGNING_DIR/certificates.txt"
           mapfile -t SIGNERS < <(awk '/^Signer #[0-9]+ certificate SHA-256 digest: / {print $NF}' "$SIGNING_DIR/certificates.txt")
           if [ "${#SIGNERS[@]}" -ne 1 ] || [ "${SIGNERS[0],,}" != "$EXPECTED" ]; then
             echo '::error::The signed APK certificate differs from the trusted fingerprint.'
             exit 1
           fi
-          mv "$SIGNING_DIR/signed.apk" KENT-CODE-stable-debug.apk
-          mv "$SIGNING_DIR/certificates.txt" KENT-CODE-stable-debug.apk.certificates.txt
-          sha256sum KENT-CODE-stable-debug.apk > KENT-CODE-stable-debug.apk.sha256
+          if [ "$("$AAPT2" dump packagename "$SIGNING_DIR/signed.apk")" != "$EXPECTED_PACKAGE" ]; then
+            echo '::error::The signed APK has an unexpected application ID.'
+            exit 1
+          fi
+          "$AAPT2" dump badging "$SIGNING_DIR/signed.apk" | sed -n '1p' > "$SIGNED_APK.badging.txt"
+          mv "$SIGNING_DIR/signed.apk" "$SIGNED_APK"
+          mv "$SIGNING_DIR/certificates.txt" "$SIGNED_APK.certificates.txt"
+          sha256sum "$SIGNED_APK" > "$SIGNED_APK.sha256"
       - name: Upload certificate-verified APK
         uses: actions/upload-artifact@v7
         with:
@@ -199,6 +212,47 @@ jobs:
             KENT-CODE-stable-debug.apk
             KENT-CODE-stable-debug.apk.sha256
             KENT-CODE-stable-debug.apk.certificates.txt
+            source-commit.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  sign-tested-preview:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stable_preview_signing &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/kent-0.10-mobile-agent')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download tested APK
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.apk_artifact_id }}
+      - name: Prepare Android SDK 35
+        shell: bash
+        run: *prepare_sdk
+      - name: Sign Preview APK and verify its certificate
+        env:
+          APK: KENT-CODE-side-by-side.apk
+          SIGNED_APK: KENT-CODE-stable-preview.apk
+          EXPECTED_PACKAGE: ai.kent.code.preview
+          KENT_ANDROID_KEYSTORE_BASE64: ${{ secrets.KENT_PREVIEW_KEYSTORE_BASE64 }}
+          KENT_ANDROID_KEY_ALIAS: ${{ secrets.KENT_PREVIEW_KEY_ALIAS }}
+          KENT_ANDROID_STORE_PASSWORD: ${{ secrets.KENT_PREVIEW_STORE_PASSWORD }}
+          KENT_ANDROID_KEY_PASSWORD: ${{ secrets.KENT_PREVIEW_KEY_PASSWORD }}
+          KENT_ANDROID_CERT_SHA256: ${{ secrets.KENT_PREVIEW_CERT_SHA256 }}
+        shell: bash
+        run: *sign_apk
+      - name: Upload certificate-verified Preview APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: KENT-CODE-stable-preview-${{ github.sha }}
+          path: |
+            KENT-CODE-stable-preview.apk
+            KENT-CODE-stable-preview.apk.sha256
+            KENT-CODE-stable-preview.apk.certificates.txt
+            KENT-CODE-stable-preview.apk.badging.txt
             source-commit.txt
           if-no-files-found: error
           compression-level: 0
