@@ -213,6 +213,21 @@ public final class KentAgent {
                         status = MissionStore.REVIEW;
                         return;
                     }
+                    MissionStore.Mission active = missions.active();
+                    if (developer != null && !repairOffered && active != null && !review
+                            && active.deniedActions == 0 && "project".equals(active.deliverable)
+                            && active.hasOutstandingDiagnostics() && developer.pendingTerminalJob.isEmpty()
+                            && events.allowTools() && events.permits("project_edit", null)) {
+                        repairOffered = true;
+                        String detail = "Проверка проекта завершилась с ненулевым кодом. "
+                                + "Прочитай сообщение ошибки и исправь причину в исходном файле проекта. "
+                                + "После правки запусти исходную проверку ещё раз. "
+                                + "Если продолжить невозможно, укажи причину.";
+                        groups.addLast(new JSONArray().put(message("user", detail)));
+                        missions.checkpointProtocol(groups);
+                        events.log("Проверка проекта", detail);
+                        continue;
+                    }
                     if (developer == null) {
                         events.log("КЕНТ", answer);
                         missions.noteResult(answer);

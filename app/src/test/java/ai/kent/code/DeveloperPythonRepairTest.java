@@ -73,12 +73,18 @@ public class DeveloperPythonRepairTest {
                         JSONObject failed = new JSONObject(latest(context));
                         assertEquals("EXITED",failed.getString("status"));assertEquals(1,failed.getInt("exit_code"));
                         assertTrue(failed.getString("stderr").contains("1 != 0"));
+                        return response("stop",new JSONObject().put("content","Проверка завершилась ошибкой."));
+                    }
+                    case 6: {
+                        JSONObject followUp = context.getJSONObject(context.length()-1);
+                        assertEquals("user",followUp.getString("role"));
+                        assertTrue(followUp.getString("content").contains("ненулевым кодом"));
                         return call(n,"project_edit",new JSONObject().put("path","counter.py")
                                 .put("expected_sha256",sha.get()).put("old_text","len(items) + 1")
                                 .put("new_text","len(items)").put("reason","Исправить подтверждённое смещение результата"));
                     }
-                    case 6: return call(n,"terminal_run",tests());
-                    case 7: {
+                    case 7: return call(n,"terminal_run",tests());
+                    case 8: {
                         JSONObject passed = new JSONObject(latest(context));
                         assertEquals("EXITED",passed.getString("status"));assertEquals(0,passed.getInt("exit_code"));
                         assertTrue(passed.getString("stderr").contains("OK"));
@@ -89,7 +95,7 @@ public class DeveloperPythonRepairTest {
             };
             new KentAgent(root,new TokenMeter(keys.prefs),store,events,script,tools).task(run,run.goal,false,"fixture-key");
             MissionStore.Mission saved = store.find(run.id);
-            assertEquals(saved.result,MissionStore.DONE,saved.status);assertEquals(8,step.get());
+            assertEquals(saved.result,MissionStore.DONE,saved.status);assertEquals(9,step.get());
             assertEquals(2,confirmedChecks.get());assertEquals(TEST,files.read("test_counter.py"));
             assertEquals(ORIGINAL.replace("len(items) + 1","len(items)"),files.read("counter.py"));
             assertEquals(1,saved.changedFiles.size());assertTrue(saved.changedFiles.get(0).endsWith("counter.py"));
