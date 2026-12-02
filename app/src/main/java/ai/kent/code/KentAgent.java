@@ -24,6 +24,7 @@ public final class KentAgent {
         default String projectNotes() { return ""; }
         default boolean allowsProjectEdits(String project) { return false; }
         default boolean hasWorkspaceContext() { return true; }
+        default boolean canRestoreWorkspaceHistory() { return hasWorkspaceContext(); }
         default boolean allowTools() { return true; }
         default boolean permits(String name, JSONObject args) { return true; }
         default boolean approveProjectCheck(String project, String fingerprint, String title, String detail) {
@@ -129,13 +130,14 @@ public final class KentAgent {
             events.usage(tokenMeter.snapshot());
             ArrayDeque<JSONArray> groups = new ArrayDeque<>();
             boolean workspaceContext = events.hasWorkspaceContext();
-            JSONArray savedGroups = workspaceContext ? missions.protocol() : new JSONArray();
+            boolean restoreContext = workspaceContext && events.canRestoreWorkspaceHistory();
+            JSONArray savedGroups = restoreContext ? missions.protocol() : new JSONArray();
             for (int i = 0; i < savedGroups.length(); i++) groups.addLast(savedGroups.getJSONArray(i));
             ArrayDeque<String> recentBatches = new ArrayDeque<>();
             boolean review = mission.needsReview();
             DeveloperProgress developer = mission.developerMode ? new DeveloperProgress(mission) : null;
-            String original = safeForContext(workspaceContext ? instruction : mission.goal);
-            String recoveryContext = !workspaceContext || developer == null ? "" : SensitiveData.redact(mission.contextSummary(), apiKey);
+            String original = safeForContext(restoreContext ? instruction : mission.goal);
+            String recoveryContext = !restoreContext || developer == null ? "" : SensitiveData.redact(mission.contextSummary(), apiKey);
             if (workspaceContext && developer == null && events.allowTools()) missions.noteStructure(safeForContext(files.tree()));
             int responseCount = 0;
             boolean repairOffered = false;
@@ -163,7 +165,7 @@ public final class KentAgent {
                 JSONArray history = context(mission, goal, recoveryContext, groups, contextBudget);
                 if (groups.size() != retained) {
                     MissionStore.Mission current = missions.active();
-                    if (workspaceContext && current != null) recoveryContext = SensitiveData.redact(current.contextSummary(), apiKey);
+                    if (restoreContext && current != null) recoveryContext = SensitiveData.redact(current.contextSummary(), apiKey);
                     history = context(mission, goal, recoveryContext, groups, contextBudget);
                     missions.checkpointProtocol(groups);
                     events.log("Контекст", "Ранние обмены свёрнуты в контрольную точку. Цель и последний обмен сохранены.");
@@ -313,7 +315,7 @@ public final class KentAgent {
                 missions.checkpointProtocol(groups);
                 if (compacted) {
                     MissionStore.Mission active = missions.active();
-                    if (workspaceContext && active != null) recoveryContext = SensitiveData.redact(active.contextSummary(), apiKey);
+                    if (restoreContext && active != null) recoveryContext = SensitiveData.redact(active.contextSummary(), apiKey);
                 }
             }
         } catch (InterruptedException e) {

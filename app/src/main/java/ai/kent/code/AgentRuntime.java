@@ -98,7 +98,7 @@ final class AgentRuntime {
                 SafeWorkspace selected = null;
                 if (session.hasWorkspaceContext()) {
                     if (!session.mission.workspaceId.isEmpty()) selected = LabWorkspace.open(context, session.mission.workspaceId);
-                    else if (WorkPolicy.EXPLAIN.equals(session.mode)) selected = data.projects.projectWorkspace(session.mission.projectId);
+                    else if (session.isExplanation()) selected = data.projects.projectWorkspace(session.mission.projectId);
                     else selected = data.workspace;
                 }
                 KentAgent.Events events = session;
@@ -201,6 +201,14 @@ final class AgentRuntime {
         @Override public boolean cancelled() { return stopped || active != this; }
         @Override public String stopStatus() { return stopStatus; }
         @Override public SecureKeyStore settings() { return data.keys; }
+        private boolean isExplanation() {
+            return WorkPolicy.EXPLAIN.equals(mode) || WorkPolicy.EXPLAIN.equals(permissions.mode(data.keys, mission.developerMode));
+        }
+
+        @Override public boolean canRestoreWorkspaceHistory() {
+            return hasWorkspaceContext() && (!isExplanation() || WorkPolicy.EXPLAIN.equals(mode));
+        }
+
         @Override public boolean hasWorkspaceContext() {
             return WorkPolicy.hasWorkspaceContext(mode, mission.projectId, mission.workspaceId)
                     && WorkPolicy.hasWorkspaceContext(permissions.mode(data.keys, mission.developerMode),
