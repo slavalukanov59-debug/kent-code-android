@@ -157,6 +157,15 @@ public final class ConnectionCatalogTest {
         assertEquals("unknown",new JSONArray(keys.ledger.getString("task.run","")).getJSONObject(2).getString("state"));
         assertEquals("Остаток лимита ключа: 4 USD",CreditBalance.parse("openrouter_key",new JSONObject("{\"data\":{\"limit_remaining\":4}}")).label);
     }
+    @Test public void brokenLedgerDoesNotPreventRecoveryOfOtherTasks() throws Exception {
+        SecureKeyStore keys = new SecureKeyStore(ProviderAccountingTest.inMemoryPreferences());
+        keys.ledger.edit().putString("task.bad","{broken").putString("task.good","[{\"state\":\"pending\"}]").commit();
+        BudgetController.recoverInterrupted(keys);
+        assertEquals("{broken",keys.ledger.getString("task.bad",""));
+        assertEquals("unknown",new JSONArray(keys.ledger.getString("task.good","")).getJSONObject(0).getString("state"));
+        assertThrows(BudgetController.Limit.class,()->BudgetController.reserve(keys,"bad","ai_flex","m",new JSONArray(),new JSONArray(),32));
+    }
+
     private static BudgetController.Reservation reserve(SecureKeyStore keys) throws Exception {
         return BudgetController.reserve(keys,"run","openrouter","m",new JSONArray(),new JSONArray(),32);
     }

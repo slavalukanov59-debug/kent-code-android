@@ -58,10 +58,11 @@ public final class ComposerProbe extends Instrumentation implements Application.
             sendStringSync(DRAFT);
             waitFor(() -> DRAFT.equals(snapshot().text), "type draft");
             waitFor(() -> snapshot().frameBottom < portrait.frameBottom - portrait.density * 64, "visible IME frame resize");
-            Snapshot ime = snapshot();
-            measurements.append("ime ").append(ime).append('\n');
-            check(ime.available && ime.visibleHeight >= ime.height - 2 && ime.bottom <= ime.frameBottom + 2,
-                    "IME covers composer");
+            waitFor(() -> {
+                Snapshot s = snapshot();
+                return s.available && s.visibleHeight >= s.height - 2 && s.bottom <= s.frameBottom + 2;
+            }, "IME covers composer");
+            measurements.append("ime ").append(snapshot()).append('\n');
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             waitFor(() -> snapshot().frameBottom >= portrait.frameBottom - 2, "dismiss IME");
             Activity beforeRotation = visible;

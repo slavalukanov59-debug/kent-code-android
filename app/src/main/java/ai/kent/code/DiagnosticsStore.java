@@ -43,14 +43,16 @@ final class DiagnosticsStore {
         final String missionId;
         final String fingerprint;
         final String snapshotSha;
+        final boolean checksProject;
 
-        private Record(String id, String missionId, String fingerprint, String snapshotSha, String command, String directory,
+        private Record(String id, String missionId, String fingerprint, String snapshotSha, boolean checksProject, String command, String directory,
                        String status, String stdout, String stderr, String detail, Integer exitCode,
                        long startedAt, long finishedAt, boolean mayStillBeRunning) {
             this.id = id;
             this.missionId = missionId;
             this.fingerprint = fingerprint;
             this.snapshotSha = snapshotSha;
+            this.checksProject = checksProject;
             this.command = command;
             this.directory = directory;
             this.status = status;
@@ -64,19 +66,19 @@ final class DiagnosticsStore {
         }
 
         static Record starting(String missionId, String command, String directory) {
-            return new Record(UUID.randomUUID().toString(), missionId, "", "", command, directory,
+            return new Record(UUID.randomUUID().toString(), missionId, "", "", false, command, directory,
                     "PREPARING", "", "", "Подготовка проверки.", null, System.currentTimeMillis(), 0, false);
         }
 
-        Record running(String fingerprint) { return running(fingerprint, ""); }
+        Record running(String fingerprint) { return running(fingerprint, "", false); }
 
-        Record running(String fingerprint, String snapshotSha) {
-            return new Record(id, missionId, fingerprint, snapshotSha, command, directory, "RUNNING", "", "",
+        Record running(String fingerprint, String snapshotSha, boolean checksProject) {
+            return new Record(id, missionId, fingerprint, snapshotSha, checksProject, command, directory, "RUNNING", "", "",
                     "Ожидание результата Termux.", null, startedAt, 0, false);
         }
 
         Record observed(CommandResult result, String fingerprint) {
-            return new Record(id, missionId, fingerprint, snapshotSha, command, directory, result.status.name(), result.stdout,
+            return new Record(id, missionId, fingerprint, snapshotSha, checksProject, command, directory, result.status.name(), result.stdout,
                     result.stderr, result.detail, result.exitCode, startedAt, System.currentTimeMillis(), result.mayStillBeRunning());
         }
 
@@ -87,6 +89,8 @@ final class DiagnosticsStore {
                     .put("started_at", startedAt).put("finished_at", finishedAt)
                     .put("duration_ms", finishedAt == 0 ? JSONObject.NULL : Math.max(0, finishedAt - startedAt))
                     .put("snapshot_sha256", snapshotSha)
+                    .put("project_check", checksProject && !snapshotSha.isEmpty() && "EXITED".equals(status)
+                            && exitCode != null && !mayStillBeRunning)
                     .put("may_still_be_running", mayStillBeRunning);
         }
 
@@ -106,7 +110,7 @@ final class DiagnosticsStore {
         }
 
         private static Record read(JSONObject data) throws JSONException {
-            return new Record(data.getString("job_id"), data.getString("mission_id"), data.getString("fingerprint"), data.optString("snapshot_sha256"),
+            return new Record(data.getString("job_id"), data.getString("mission_id"), data.getString("fingerprint"), data.optString("snapshot_sha256"), data.optBoolean("checksProject"),
                     data.getString("command"), data.getString("directory"), data.getString("status"),
                     data.getString("stdout"), data.getString("stderr"), data.getString("detail"),
                     data.isNull("exit_code") ? null : data.getInt("exit_code"), data.getLong("started_at"),
@@ -117,7 +121,8 @@ final class DiagnosticsStore {
     synchronized void save(Record record) throws IOException {
         File temp = File.createTempFile(".diagnostic-", ".tmp", directory);
         try {
-            JSONObject data = record.json().put("mission_id", record.missionId).put("fingerprint", record.fingerprint);
+            JSONObject data = record.json().put("mission_id", record.missionId).put("fingerprint", record.fingerprint)
+                    .put("checksProject", record.checksProject);
             try (FileOutputStream output = new FileOutputStream(temp)) {
                 output.write(data.toString().getBytes(StandardCharsets.UTF_8));
                 output.getFD().sync();

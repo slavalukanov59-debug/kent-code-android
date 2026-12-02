@@ -320,7 +320,9 @@ public final class KentAgent {
             if (events.cancelled()) return;
             String detail = SensitiveData.redact(safeError(e), apiKey);
             if (e instanceof SocketTimeoutException) status = MissionStore.REVIEW;
-            if (e instanceof java.net.UnknownHostException || e instanceof java.net.ConnectException) status = MissionStore.NETWORK;
+            if (e instanceof java.net.UnknownHostException || e instanceof java.net.ConnectException
+                    || e instanceof java.net.NoRouteToHostException) status = MissionStore.NETWORK;
+            if (e instanceof ProviderCircuit.Paused) status = MissionStore.PAUSED;
             if (e instanceof BudgetController.Limit) status = MissionStore.BUDGET;
             try { missions.noteError(errorCategory(e), detail); }
             catch (RuntimeException ignored) { status = MissionStore.REVIEW; }
@@ -483,6 +485,7 @@ public final class KentAgent {
         boolean stream = events.streamEnabled(profile.id, mission.model);
         StringBuilder preview = new StringBuilder();
         long[] lastPreview = {0};
+        ProviderCircuit.SHARED.before(profile,mission.model);
         try (BudgetController.Reservation charge = BudgetController.reserve(keys, mission.id, profile.id,
                 mission.model, messages, allowed, maxOutput)) {
             JSONObject answer = inference.exchange(profile, mission.model, apiKey, messages, allowed, stream,
@@ -510,12 +513,12 @@ public final class KentAgent {
     }
 
     private static String safeError(Exception error) {
-        if (error instanceof ProviderInference.HttpError || error instanceof BudgetController.Limit) return error.getMessage();
+        if (error instanceof ProviderInference.HttpError || error instanceof BudgetController.Limit || error instanceof ProviderCircuit.Paused)
+            return error.getMessage();
         if (error instanceof SocketTimeoutException)
             return "Истекло время ожидания ответа. Проверьте списание у провайдера перед повтором.";
-        if (error instanceof java.net.UnknownHostException || error instanceof java.net.ConnectException)
-            return "Провайдер недоступен. Проверьте подключение и продолжите миссию.";
-        if (error instanceof javax.net.ssl.SSLException) return "Ошибка защищённого подключения к провайдеру.";
+        String network = ApiRetryPolicy.networkDescription(error);
+        if (!network.isEmpty()) return network;
         if (error.getClass() == IOException.class) return clip(error.getMessage(), 500);
         if (error instanceof org.json.JSONException) return "Провайдер вернул неполные данные запроса инструмента.";
         if (error instanceof IllegalStateException) return clip(error.getMessage(), 500);
@@ -620,10 +623,10 @@ public final class KentAgent {
             }
             if (!observed.isEmpty() && !jobId.isEmpty()) {
                 if (jobId.equals(pendingTerminalJob)) pendingTerminalJob = "";
-                if (missions.recordDiagnostic(jobId, terminal.optLong("started_at"), observed)) {
+                if (missions.recordDiagnostic(jobId, terminal.optLong("started_at"), observed, terminal, result.failed)) {
                     verificationFailed = !MissionStore.SUCCEEDED.equals(observed);
                 } else {
-                    detail += "\nПроверка запущена до последних изменений проекта.";
+                    detail += "\nПроверка не подтверждает текущую версию проекта.";
                 }
             }
 
@@ -682,7 +685,8 @@ public final class KentAgent {
             missions.noteResult(evidence ? facts + "\n\nСводка модели\n" + answer : facts.toString());
             missions.recordPhase(MissionStore.RESULT, evidence ? MissionStore.SUCCEEDED : MissionStore.FAILED);
             return review || !evidence || verificationFailed || !pendingTerminalJob.isEmpty() || active.deniedActions > 0
-                    || active.failedActions > active.correctedWriteFailures
+                    || active.hasOutstandingDiagnostics()
+                    || active.failedActions > active.correctedWriteFailures + active.correctedDiagnosticFailures
                     || (changed && !MissionStore.SUCCEEDED.equals(active.phaseStatus.get(MissionStore.VERIFICATION)))
                     ? MissionStore.REVIEW : analysisOnly ? MissionStore.ANSWERED : MissionStore.DONE;
         }
@@ -703,6 +707,8 @@ public final class KentAgent {
         if ("github_commit".equals(active.deliverable) && !active.githubCommitPublished) {
             return "Подтверждённых коммитов GitHub: 0.";
         }
+        if (active.hasOutstandingDiagnostics())
+            return "Одна из проверок проекта завершилась ошибкой. После исправления повторите ту же команду в том же каталоге.";
         if (active.projectFilesChanged && !active.diagnosticCompleted)
             return "После изменения файлов нет подтверждённого результата проверки проекта.";
         if ("diagnostics".equals(active.deliverable) && !active.diagnosticCompleted) {

@@ -202,6 +202,10 @@ final class TerminalTools {
                 + (selected.equals(".") ? "" : "/" + selected) + (directory.equals(".") ? "" : "/" + directory)
                 : "~" + (directory.equals(".") ? "" : "/" + directory);
         String[] privateValues = secrets.exportSecrets();
+        for (int i = 0; i < outputs.length(); i++) {
+            if (SensitiveData.containsCredential(outputs.getString(i), privateValues))
+                return rejected("Имя файла результата содержит закрытые учётные данные.");
+        }
         String display = command.display();
         if (!display.equals(redact(display, privateValues)) || !folder.equals(redact(folder, privateValues)))
             return rejected("Команда или путь содержит данные, похожие на секрет.");
@@ -248,7 +252,7 @@ final class TerminalTools {
                         approval + "\nSHA-256: " + snapshot.sha256))
                     return CommandResult.rejected("Запуск снимка отклонён пользователем.");
                 if (events.cancelled() || current.cancelled.get()) return stopped();
-                current.running(fingerprint, snapshot.sha256);
+                current.running(fingerprint, snapshot.sha256, !"version".equals(command.check));
                 return loopback.runAllowed(command, directory, timeout, snapshot, current.record.id, outputs, current.cancelled::get);
             } catch (IOException failed) {
                 if (current.cancelled.get()) return stopped();
@@ -459,11 +463,11 @@ final class TerminalTools {
         }
 
         void running(String fingerprint) throws IOException {
-            running(fingerprint, "");
+            running(fingerprint, "", false);
         }
 
-        void running(String fingerprint, String snapshotSha) throws IOException {
-            save(record.running(fingerprint, snapshotSha));
+        void running(String fingerprint, String snapshotSha, boolean checksProject) throws IOException {
+            save(record.running(fingerprint, snapshotSha, checksProject));
             updateUi();
         }
 

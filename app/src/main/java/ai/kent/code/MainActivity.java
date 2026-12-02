@@ -100,6 +100,7 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
     private Dialog runtimeApprovalDialog;
     private String runtimeApprovalId = "";
     private boolean runtimeWasBusy;
+    private String renderedProject = "";
     private volatile boolean foreground;
     private GitHubPanel githubPanel;
     private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -130,7 +131,7 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
     private static final int REQ_MEMORY_EXPORT = 744;
     private static final int REQ_WORKSPACE_EXPORT = 745;
     private static final int REQ_PROJECTS = 746;
-    private static final int REQ_TERMUX_HELPER = 747;
+    private static final int REQ_TERMUX_HELPER = 751;
     private TextView creditLabel;
     private String creditText = CreditBalance.UNKNOWN_LABEL;
     private int creditGeneration;
@@ -144,6 +145,7 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
     private LinearLayout mainArea;
     private View appHeader;
     private View appNavigation;
+    private View chatControls;
     private boolean chatTyping;
 
     private TextView providerLabel;
@@ -434,6 +436,20 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
                 updateChrome();
                 return WindowInsets.CONSUMED;
             });
+        } else {
+            // Before API 30 adjustResize changes the visible frame without publishing IME insets.
+            // Compare against the display's usable height; the resized app itself can already be shorter.
+            android.graphics.Rect visibleFrame = new android.graphics.Rect();
+            android.graphics.Point usableSize = new android.graphics.Point();
+            app.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                app.getWindowVisibleDisplayFrame(visibleFrame);
+                getWindowManager().getDefaultDisplay().getSize(usableSize);
+                boolean visible = usableSize.y - visibleFrame.bottom > dp(100);
+                if (visible != chatTyping) {
+                    chatTyping = visible;
+                    updateChrome();
+                }
+            });
         }
         setContentView(app);
         app.requestApplyInsets();
@@ -497,6 +513,7 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
         int visibility = tab == 0 && chatTyping ? View.GONE : View.VISIBLE;
         if (appHeader != null && appHeader.getVisibility() != visibility) appHeader.setVisibility(visibility);
         if (appNavigation != null && appNavigation.getVisibility() != visibility) appNavigation.setVisibility(visibility);
+        if (chatControls != null && chatControls.getVisibility() != visibility) chatControls.setVisibility(visibility);
     }
 
     @Override public void onBackPressed() {
@@ -519,8 +536,14 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
             if (!draftScope.isEmpty()) {
                 android.content.SharedPreferences.Editor edit = getSharedPreferences("kent_chat_drafts", MODE_PRIVATE).edit();
                 if (chatDraft.isEmpty()) edit.remove(draftScope).remove(draftScope + ".a").remove(draftScope + ".b");
-                else edit.putString(draftScope, chatDraft).putInt(draftScope + ".a", draftCursor)
-                        .putInt(draftScope + ".b", draftEnd);
+                else {
+                    try {
+                        edit.putString(draftScope, redactChat(chatDraft)).putInt(draftScope + ".a", draftCursor)
+                                .putInt(draftScope + ".b", draftEnd);
+                    } catch (IllegalStateException unavailable) {
+                        return; // Keep the prior protected draft if local secrets cannot be inspected.
+                    }
+                }
                 edit.apply();
             }
         }
@@ -633,12 +656,15 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
         addControl(development, WorkPolicy.label(permissions.mode(secrets, developer)), developer,
                 () -> selectWorkMode(permissions));
         String selectedProject = secrets.developerProject();
+        renderedProject = selectedProject;
         addControl(development, developer && !selectedProject.isEmpty() ? selectedProject : "Проекты",
                 false, this::openProjects);
         Button projectButton = (Button) development.getChildAt(development.getChildCount() - 1);
         projectButton.setSingleLine(true);
         projectButton.setEllipsize(TextUtils.TruncateAt.START);
         projectButton.setContentDescription(selectedProject.isEmpty() ? "Проекты" : "Проекты · " + selectedProject);
+        chatControls = development;
+        development.setVisibility(chatTyping ? View.GONE : View.VISIBLE);
         mainArea.addView(development);
 
         offeredProjectExport = actionButton("Сохранить подготовленный ZIP", workspaceExport::chooseOffered);
@@ -921,12 +947,22 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
         startActivityForResult(i, REQ_JOURNAL_EXPORT);
     }
 
+    private String[] exportCredentials() {
+        try { return secrets.exportSecrets(); }
+        catch (IllegalStateException unavailable) {
+            runOnUiThread(() -> toast("Не удалось сверить сохранённые ключи. Откройте настройки подключений."));
+            return null;
+        }
+    }
+
     private void saveJournalTo(Uri target) {
         executor.submit(() -> {
+            String[] known = exportCredentials();
+            if (known == null) return;
             try (java.io.OutputStream out = getContentResolver().openOutputStream(target, "w")) {
                 if (out == null) throw new IOException("Не удалось открыть файл экспорта");
-                journal.export(out);
-                runOnUiThread(() -> toast("Журнал экспортирован. Не публикуй секреты из чата."));
+                journal.export(out, known);
+                runOnUiThread(() -> toast("Журнал экспортирован."));
             } catch (Exception e) {
                 runOnUiThread(() -> toast("Не удалось экспортировать: " + e.getMessage()));
             }
@@ -954,13 +990,17 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
     }
 
     private String cleanPrompt(String value) {
-        String safe = SensitiveData.redact(value.trim());
         try {
-            for (String secret : secrets.exportSecrets()) safe = SensitiveData.redact(safe,secret);
+            return redactChat(value.trim());
         } catch (IllegalStateException unavailable) {
             runOnUiThread(() -> toast("Не удалось прочитать защищённые настройки для удаления секретов из текста."));
             return "";
         }
+    }
+
+    private String redactChat(String value) {
+        String safe = SensitiveData.redact(value);
+        for (String secret : secrets.exportSecrets()) safe = SensitiveData.redact(safe, secret);
         return safe;
     }
 
@@ -1018,7 +1058,10 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
     @Override public void runtimeChanged() {
         if (!foreground || isDestroyed() || runtime == null) return;
         boolean busy = runtime.busy();
-        if (runtimeWasBusy && !busy) requestCredits(true);
+        if (runtimeWasBusy && !busy) {
+            if (tab == 0 && !renderedProject.equals(secrets.developerProject())) draw();
+            requestCredits(true);
+        }
         runtimeWasBusy = busy;
         AgentRuntime.Approval approval = runtime.approval();
         if (approval == null) dismissRuntimeApproval();
@@ -1133,8 +1176,13 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
             dialog.dismiss();
         });
         allow.setOnClickListener(v -> {
-            runtime.decide(approval.id(), true, remember.isChecked());
-            dialog.dismiss();
+            try {
+                runtime.decide(approval.id(), true, remember.isChecked());
+                dialog.dismiss();
+            } catch (IllegalStateException unavailable) {
+                remember.setChecked(false);
+                toast("Не удалось сохранить разрешение. Проверьте проект и подтвердите отдельный запуск.");
+            }
         });
         dialog.show();
         Window window = dialog.getWindow();
@@ -2355,9 +2403,11 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
         MissionStore.Mission selected = missionStore.find(pendingMissionExportId);
         if (selected == null) { toast("Задача не найдена"); return; }
         executor.submit(() -> {
+            String[] known = exportCredentials();
+            if (known == null) return;
             try (java.io.OutputStream out = getContentResolver().openOutputStream(target, "w")) {
                 if (out == null) throw new IOException("Не удалось открыть документ.");
-                out.write(selected.report().getBytes(StandardCharsets.UTF_8));
+                out.write(new ExportRedaction(known).text(selected.report()).getBytes(StandardCharsets.UTF_8));
                 runOnUiThread(() -> toast("Отчёт задачи сохранён"));
             } catch (IOException e) {
                 runOnUiThread(() -> toast("Не удалось сохранить отчёт задачи."));
@@ -2388,14 +2438,16 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
 
     private void saveMemory(Uri target) {
         executor.submit(() -> {
+            String[] known = exportCredentials();
+            if (known == null) return;
             try (java.io.OutputStream output = getContentResolver().openOutputStream(target, "w")) {
                 if (output == null) throw new IOException("Не удалось открыть документ.");
                 try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(output)) {
                     zip.putNextEntry(new java.util.zip.ZipEntry("missions.json"));
-                    missionStore.exportReadable(zip);
+                    missionStore.exportReadable(zip, known);
                     zip.closeEntry();
                     zip.putNextEntry(new java.util.zip.ZipEntry("chat.jsonl"));
-                    journal.export(zip);
+                    journal.export(zip, known);
                     zip.closeEntry();
                     zip.putNextEntry(new java.util.zip.ZipEntry("settings.json"));
                     org.json.JSONObject settings = new org.json.JSONObject()
@@ -2404,7 +2456,7 @@ public final class MainActivity extends Activity implements AgentRuntime.Screen 
                             .put("openRouterModel", secrets.modelFor("openrouter"))
                             .put("autopilot", secrets.autopilotEnabled())
                             .put("bridgeEnabled", secrets.bridgeEnabled());
-                    zip.write(settings.toString(2).getBytes(StandardCharsets.UTF_8));
+                    zip.write(new ExportRedaction(known).json(settings).toString().getBytes(StandardCharsets.UTF_8));
                     zip.closeEntry();
                 }
                 runOnUiThread(() -> toast("Локальная память экспортирована."));

@@ -14,7 +14,13 @@ final class BudgetController {
     static synchronized Reservation reserve(SecureKeyStore keys, String task, String id, String model,
                                            JSONArray messages, JSONArray tools, int maxOutput) throws Exception {
         String ledger = "task." + task;
-        JSONArray history = new JSONArray(keys.ledger.getString(ledger, "[]"));
+        JSONArray history;
+        try {
+            history = new JSONArray(keys.ledger.getString(ledger, "[]"));
+            for (int i=0;i<history.length();i++) history.getJSONObject(i);
+        } catch (JSONException | ClassCastException damaged) {
+            throw new Limit("Журнал расходов этой задачи повреждён. Сохраните локальные данные и начните отдельную задачу.");
+        }
         if (history.length() >= keys.maxCalls(id)) throw new Limit("Достигнут предел вызовов задачи. Измените бюджет в настройках подключения.");
         String kind = keys.profile(id).kind;
         BigDecimal cap = keys.maxUsd(id);
@@ -170,18 +176,20 @@ final class BudgetController {
     static synchronized void recoverInterrupted(SecureKeyStore keys) {
         android.content.SharedPreferences.Editor edit = keys.ledger.edit();
         boolean dirty = false;
-        try {
-            for (java.util.Map.Entry<String,?> entry : keys.ledger.getAll().entrySet()) {
-                if (!entry.getKey().startsWith("task.")) continue;
-                JSONArray rows = new JSONArray((String) entry.getValue());
+        for (java.util.Map.Entry<String,?> entry : keys.ledger.getAll().entrySet()) {
+            if (!entry.getKey().startsWith("task.")) continue;
+            try {
+                JSONArray rows = new JSONArray((String)entry.getValue());
                 boolean changed = false;
-                for (int i = 0; i < rows.length(); i++) {
+                for (int i=0;i<rows.length();i++) {
                     JSONObject row = rows.getJSONObject(i);
-                    if ("pending".equals(row.optString("state"))) { row.put("state","unknown"); changed = true; }
+                    if ("pending".equals(row.optString("state"))) {row.put("state","unknown"); changed=true;}
                 }
-                if (changed) { edit.putString(entry.getKey(),rows.toString()); dirty = true; }
+                if (changed) {edit.putString(entry.getKey(),rows.toString()); dirty=true;}
+            } catch (JSONException | ClassCastException invalid) {
+                // Preserve the damaged task unchanged. reserve() refuses only this task until the ledger is restored.
             }
-        } catch (JSONException invalid) { throw new IllegalStateException("Журнал расходов повреждён.",invalid); }
+        }
         if (dirty) SecureKeyStore.checked(edit);
     }
 

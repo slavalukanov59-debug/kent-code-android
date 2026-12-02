@@ -32,13 +32,13 @@ final class ProjectPermissions {
     }
 
     boolean checkAllowed(String project, String fingerprint) {
-        String binding = directoryIdentity(project);
+        String binding = directoryIdentity(context, project);
         return !binding.isEmpty() && !fingerprint.isEmpty()
                 && binding.equals(grants.getString(checkKey(project, fingerprint), ""));
     }
 
     void grantCheck(String project, String fingerprint) {
-        String identity = directoryIdentity(project);
+        String identity = directoryIdentity(context, project);
         if (identity.isEmpty()) throw new IllegalStateException("Рабочая копия проекта недоступна");
         if (!grants.edit().putString(checkKey(project, fingerprint), identity).commit())
             throw new IllegalStateException("Не удалось сохранить разрешение");
@@ -55,7 +55,7 @@ final class ProjectPermissions {
         return "check:" + project.length() + ":" + project + ":" + fingerprint;
     }
 
-    private String directoryIdentity(String project) {
+    static String directoryIdentity(Context context, String project) {
         if (project == null || project.isEmpty()) return "";
         try {
             java.io.File directory = KentLocalData.get(context).projects.projectWorkspace(project).root();
@@ -67,7 +67,7 @@ final class ProjectPermissions {
     }
 
     boolean editsAllowed(String projectId) {
-        String binding = directoryIdentity(projectId);
+        String binding = directoryIdentity(context, projectId);
         return !binding.isEmpty() && binding.equals(grants.getString("edit-directory:" + projectId, ""));
     }
 
@@ -75,7 +75,7 @@ final class ProjectPermissions {
         if (projectId == null || projectId.isEmpty()) throw new IllegalArgumentException("Выберите проект");
         SharedPreferences.Editor change = grants.edit();
         if (allowed) {
-            String binding = directoryIdentity(projectId);
+            String binding = directoryIdentity(context, projectId);
             if (binding.isEmpty()) throw new IllegalStateException("Рабочая копия проекта недоступна");
             change.putString("edit-directory:" + projectId, binding);
         } else change.remove("edit-directory:" + projectId);

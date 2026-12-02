@@ -118,6 +118,11 @@ final class AgentRuntime {
             } finally {
                 synchronized (AgentRuntime.this) {
                     if (active == session) {
+                        if (session.mission.developerMode && session.mission.projectId.equals(data.keys.developerProject())) {
+                            MissionStore.Mission completed = data.missions.find(session.mission.id);
+                            if (completed != null && !completed.projectId.equals(session.mission.projectId))
+                                data.keys.developerProject(completed.projectId);
+                        }
                         pending = null;
                         decision = null;
                         active = null;
@@ -149,6 +154,12 @@ final class AgentRuntime {
         changed();
     }
 
+    synchronized void systemStop(String runId, String detail) {
+        if (!owns(runId) || active.stopped) return;
+        try { data.missions.systemPauseReason(runId, detail); }
+        finally { stop(MissionStore.PAUSED, runId); }
+    }
+
     synchronized void startupFailure(String runId) {
         if (!owns(runId) || active.started) return;
         data.missions.noteError("Служба Android", "Не удалось показать уведомление и запустить задачу.");
@@ -175,6 +186,8 @@ final class AgentRuntime {
         volatile String stopStatus = MissionStore.PAUSED;
         private String currentTool = "";
         private org.json.JSONObject currentArgs;
+        private String approvalTool = "";
+        private org.json.JSONObject approvalArgs;
 
         Session(MissionStore.Mission mission, String instruction, String key, String mode) {
             this.mode = mode;
@@ -196,23 +209,24 @@ final class AgentRuntime {
         }
 
         private synchronized boolean actionStillAllowed() {
-            return allowTools() && permittedByProfile(currentTool, currentArgs);
+            return allowTools() && permittedByProfile(approvalTool, approvalArgs);
         }
 
         private boolean permittedByProfile(String name, org.json.JSONObject args) {
             return WorkPolicy.allows(mode, name, args)
-                    && WorkPolicy.allows(permissions.mode(data.keys, mission.developerMode), name, args);
+                    && WorkPolicy.allows(permissions.mode(data.keys, mission.developerMode), name, args)
+                    && !(WorkPolicy.PROJECT.equals(mode) && "terminal_run".equals(name) && args != null
+                            && !args.has("source") && data.missions.projectForRun(mission.runId).isEmpty());
         }
         @Override public int maxCalls(String id) { return data.keys.maxCalls(id); }
         @Override public int maxMinutes(String id) { return data.keys.maxMinutes(id); }
         @Override public String projectNotes() {
-            MissionStore.Mission current = data.missions.active();
-            return cancelled() || current == null || !mission.id.equals(current.id) ? ""
-                    : ProjectNotes.read(context, data.keys, mission.provider, current.projectId);
+            return cancelled() ? "" : ProjectNotes.read(context, data.keys, mission.provider,
+                    data.missions.projectForRun(mission.runId));
         }
 
         @Override public boolean allowsProjectEdits(String project) {
-            return !cancelled() && mission.projectId.equals(project) && permissions.editsAllowed(project);
+            return !cancelled() && project != null && project.equals(data.missions.projectForRun(mission.runId)) && permissions.editsAllowed(project);
         }
 
         @Override public void streamText(String text) {
@@ -242,7 +256,7 @@ final class AgentRuntime {
         @Override public void missionChanged() { changed(); }
 
         @Override public boolean approveProjectCheck(String project, String fingerprint, String title, String detail) {
-            if (project == null || !project.equals(mission.projectId) || project.isEmpty()
+            if (project == null || project.isEmpty() || !project.equals(data.missions.projectForRun(mission.runId))
                     || fingerprint == null || fingerprint.isEmpty()) return approve(title, detail);
             if (!cancelled() && permissions.checkAllowed(project, fingerprint)) return true;
             return ask(title, detail, project, fingerprint);
@@ -254,33 +268,53 @@ final class AgentRuntime {
 
         private boolean ask(String title, String detail, String project, String fingerprint) {
             synchronized (AgentRuntime.this) {
+                String requestedTool;
+                org.json.JSONObject requestedArgs;
+                synchronized (this) {
+                    requestedTool = project.isEmpty() ? currentTool : "terminal_run";
+                    requestedArgs = project.isEmpty() ? currentArgs : null;
+                }
+                try {
+                    while (pending != null && !cancelled()) AgentRuntime.this.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
                 if (cancelled()) return false;
                 String safe = SensitiveData.redact(detail, key);
-                data.missions.runtimeState(MissionStore.APPROVAL, title + "\n" + safe);
-                pending = new Approval(UUID.randomUUID().toString(), title, safe, project, fingerprint);
+                if (!data.missions.approvalState(mission.runId, MissionStore.APPROVAL, title + "\n" + safe)) return false;
+                synchronized (this) {
+                    approvalTool = requestedTool;
+                    approvalArgs = requestedArgs;
+                }
+                Approval requested = new Approval(UUID.randomUUID().toString(), title, safe, project, fingerprint);
+                pending = requested;
                 decision = null;
                 changed();
                 long deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(5);
                 try {
-                    while (decision == null && !cancelled()) {
+                    while (pending == requested && decision == null && !cancelled()) {
                         long remain = deadline - SystemClock.elapsedRealtime();
                         if (remain <= 0) {
                             stopped = true;
-                            data.missions.noteError("Подтверждение", "Время ожидания решения истекло. Продолжите задачу на экране.");
+                            log("Пауза", "Время ожидания решения истекло. Продолжите задачу на экране.");
                             break;
                         }
                         AgentRuntime.this.wait(remain);
                     }
-                    return !cancelled() && Boolean.TRUE.equals(decision) && actionStillAllowed();
+                    return pending == requested && !cancelled() && Boolean.TRUE.equals(decision) && actionStillAllowed();
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     stopped = true;
                     return false;
                 } finally {
-                    pending = null;
-                    decision = null;
-                    data.missions.runtimeState(MissionStore.RUNNING, "");
-                    changed();
+                    if (pending == requested) {
+                        pending = null;
+                        decision = null;
+                        data.missions.approvalState(mission.runId, MissionStore.RUNNING, "");
+                        AgentRuntime.this.notifyAll();
+                        changed();
+                    }
                 }
             }
         }

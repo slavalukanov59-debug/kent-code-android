@@ -72,13 +72,13 @@ public final class AgentService extends Service {
     }
 
     @Override public void onTimeout(int startId, int fgsType) {
-        if (runtime != null) runtime.stop(MissionStore.PAUSED, current);
+        if (runtime != null) runtime.systemStop(current, "Android исчерпал квоту фоновой передачи данных. Продолжите задачу из приложения.");
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf(startId);
     }
 
     @Override public void onDestroy() {
-        if (runtime != null) runtime.stop(MissionStore.PAUSED, current);
+        if (runtime != null) runtime.systemStop(current, "Android завершил службу. Задачу можно продолжить вручную.");
         super.onDestroy();
     }
 }

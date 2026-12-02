@@ -41,7 +41,7 @@ public class ProviderTransportTest {
         final String method, path, body;
         final Map<String,String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         final OutputStream out;
-        String location = "", retryAfter = "";
+        String location = "", retryAfter = "", requestId = "";
         Exchange(Socket socket) throws IOException {
             InputStream in = socket.getInputStream();
             String[] request = line(in).split(" ");
@@ -82,6 +82,7 @@ public class ProviderTransportTest {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         String headers = "HTTP/1.1 " + status + " Fixture\r\nContent-Type: " + mime + "\r\nContent-Length: "
                 + bytes.length + "\r\nConnection: close\r\n";
+        if (!ex.requestId.isEmpty()) headers += "X-Request-ID: " + ex.requestId + "\r\n";
         if (!ex.location.isEmpty()) headers += "Location: " + ex.location + "\r\n";
         if (!ex.retryAfter.isEmpty()) headers += "Retry-After: " + ex.retryAfter + "\r\n";
         ex.out.write((headers + "\r\n").getBytes(StandardCharsets.US_ASCII));
@@ -153,6 +154,68 @@ public class ProviderTransportTest {
                 p,"model","fixture-token",messages(),new JSONArray(),false,()->false,t->{}));
         assertEquals(429,err.status); assertEquals(3000,err.retryAfterMillis); assertFalse(err.retryable);
     }
+    @Test public void modelAndParameterErrorsAreSanitizedAndNeverRetry() throws Exception {
+        String reference = "req_abcdef1234567890abcdef1234567890";
+        AtomicInteger n = new AtomicInteger();
+        handlers.put("/v1/chat/completions",ex -> {
+            ex.requestId = reference;
+            if (n.getAndIncrement() == 0) send(ex,"application/json",404,
+                    "{\"error\":{\"code\":\"model_not_found\",\"message\":\"private request body\"}}");
+            else send(ex,"application/json",400,
+                    "{\"error\":{\"code\":\"unsupported_parameter\",\"param\":\"tools\",\"message\":\"private request body\"}}");
+        });
+        ConnectionProfile p = ConnectionProfile.create("test","custom","chat",base);
+        SecureKeyStore keys = new SecureKeyStore(ProviderAccountingTest.inMemoryPreferences());
+        keys.configure(p,"m","",40,30,4096,"",true);
+        ProviderInference client = new ProviderInference(keys);
+        ProviderInference.HttpError missing = assertThrows(ProviderInference.HttpError.class,()->client.exchange(
+                p,"m","",messages(),new JSONArray(),false,()->false,t->{}));
+        assertEquals(reference,missing.requestId);assertEquals("model_not_found",missing.providerCode);
+        assertTrue(missing.getMessage().contains(reference));assertFalse(missing.getMessage().contains("private"));assertFalse(missing.retryable);
+        keys.markVerified(p.id,"m","tools");
+        keys.markVerified(p.id,"m","stream");
+        JSONArray functions = new JSONArray("[{\"type\":\"function\",\"function\":{\"name\":\"echo\",\"parameters\":{\"type\":\"object\"}}}]");
+        ProviderInference.HttpError option = assertThrows(ProviderInference.HttpError.class,()->client.exchange(
+                p,"m","",messages(),functions,false,()->false,t->{}));
+        assertEquals("tools",option.parameter); assertFalse(keys.toolsVerified(p.id,"m")); assertTrue(keys.streamEnabled(p.id,"m"));
+        assertFalse(keys.unsupportedStreamOptions(p.id,"m"));
+        assertEquals("",ProviderInference.safeRequestId("synthetic-secret","synthetic-secret"));
+        assertEquals("",ProviderInference.safeRequestId("bad header",""));
+        assertTrue(ProviderInference.safeRequestId("opaque-private-source","").startsWith("sha256-"));
+    }
+
+    @Test public void repeatedServerFailureStopsBeforePostAndBudgetReservation() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        handlers.put("/v1/chat/completions",ex -> {requests.incrementAndGet();send(ex,"application/json",503,"{}");});
+        ConnectionProfile p = ConnectionProfile.create("test","custom","chat",base);
+        SecureKeyStore keys = new SecureKeyStore(ProviderAccountingTest.inMemoryPreferences());
+        keys.configure(p,"m","",40,30,4096,"",true);
+        ModelProbe probe = new ModelProbe(keys);
+        for (int i=0;i<2;i++) assertThrows(ProviderInference.HttpError.class,()->probe.test(p,"m",()->false));
+        assertEquals(2,requests.get());
+        assertThrows(ProviderCircuit.Paused.class,()->probe.test(p,"m",()->false));
+        assertEquals(2,requests.get());
+        assertEquals(2,keys.ledger.getAll().keySet().stream().filter(k -> k.startsWith("task.")).count());
+    }
+
+    @Test public void breakerRecoversAutomaticallyAndJitterHonorsRetryAfter() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
+        ProviderCircuit circuit = new ProviderCircuit(clock::get);
+        ConnectionProfile p = ConnectionProfile.create("p","custom","chat",base);
+        for (int i=0;i<2;i++) {circuit.before(p,"m"); circuit.observed(p,"m",503,true);}
+        assertThrows(ProviderCircuit.Paused.class,()->circuit.before(p,"m"));circuit.before(p,"another");
+        clock.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(31));circuit.before(p,"m");
+        circuit.observed(p,"m",429,true);circuit.before(p,"m");
+        long retryAfter = ApiRetryPolicy.retryAfterMillis("8",0);
+        for(int i=0;i<20;i++) {
+            long wait = ApiRetryPolicy.waitMillis(1);
+            assertTrue(wait>=1250 && wait<=2500);assertEquals(8000,Math.max(wait,retryAfter));
+        }
+        assertTrue(ApiRetryPolicy.description(413,"").contains("контекст"));
+        assertTrue(ApiRetryPolicy.networkDescription(new java.net.UnknownHostException()).contains("DNS"));
+        assertTrue(ApiRetryPolicy.networkDescription(new javax.net.ssl.SSLHandshakeException("secret metadata")).contains("TLS"));
+    }
+
     @Test public void streamedToolWithoutTerminalIsDiscarded() throws Exception {
         handlers.put("/v1/chat/completions",ex -> send(ex,"text/event-stream",200,
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"abc\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"));

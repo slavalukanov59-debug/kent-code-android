@@ -25,6 +25,9 @@ public class LocalModelAcceptanceTest {
         SecureKeyStore settings = new SecureKeyStore(ProviderAccountingTest.inMemoryPreferences());
         settings.configure(profile, model, "", 10, 12, 768, "", true);
         settings.setReadTimeoutSeconds(profile.id, 420);
+        ModelCatalog.Result catalog = new ModelCatalog(settings).fetch(profile, "", () -> false);
+        assertNotNull("Model missing from live catalog", catalog.find(model));
+        catalog.save(settings, profile.id);
         String verification = new ModelProbe(settings).test(profile, model, () -> false);
         System.out.println(verification);
         assertTrue(verification, settings.toolsVerified(profile.id, model));

@@ -199,6 +199,35 @@ public final class MissionStoreTest {
         assertTrue(restored.active().pendingDiagnosticId.isEmpty());
     }
 
+    @Test public void aDifferentCommandVersionOrStaleReceiptCannotSettleAFailedProjectTest() throws Exception {
+        MissionStore store = new MissionStore(new MemoryFile());
+        store.begin("Проверить проект","ai_flex","m","",true,"counter");
+        String action = store.startAction("project_edit","counter/counter.py",true);
+        store.finishAction(action,MissionStore.SUCCEEDED,"Применена правка",true);
+        long after = System.currentTimeMillis() + 10;
+        String subject = "python3 -m unittest";
+        org.json.JSONObject receipt = new org.json.JSONObject().put("project_check",true).put("status","EXITED")
+                .put("snapshot_sha256","abababababababababababababababababababababababababababababababab")
+                .put("directory","counter").put("command",subject).put("started_at",after).put("finished_at",after+3).put("exit_code",1);
+        assertTrue(store.recordDiagnostic("failed",after,MissionStore.FAILED,receipt,true));
+        assertTrue(store.active().hasOutstandingDiagnostics());
+        receipt.put("exit_code",0).put("started_at",after+1);
+        store.recordDiagnostic("older",after+1,MissionStore.SUCCEEDED,receipt,false);
+        assertTrue(store.active().hasOutstandingDiagnostics());
+        receipt.put("started_at",after+4).put("finished_at",after+6).put("command","python3 --version").put("project_check",false);
+        assertFalse(store.recordDiagnostic("version",after+4,MissionStore.SUCCEEDED,receipt,false));
+        receipt.put("project_check",true).put("command","python3 -m py_compile counter.py");
+        store.recordDiagnostic("other",after+4,MissionStore.SUCCEEDED,receipt,false);
+        assertTrue(store.active().hasOutstandingDiagnostics());
+        receipt.put("command",subject).put("directory","different");
+        store.recordDiagnostic("other-project",after+4,MissionStore.SUCCEEDED,receipt,false);
+        assertTrue(store.active().hasOutstandingDiagnostics());
+        receipt.put("directory","counter");
+        store.recordDiagnostic("rerun",after+4,MissionStore.SUCCEEDED,receipt,false);
+        assertFalse(store.active().hasOutstandingDiagnostics());
+        assertEquals(1,store.active().correctedDiagnosticFailures);
+    }
+
     @Test public void onlyOneWorkerCanClaimARunAndAnOldGenerationCannotResume() throws Exception {
         MissionStore store = new MissionStore(new MemoryFile());
         MissionStore.Mission first = store.begin("Задача", "ai_flex", "m");

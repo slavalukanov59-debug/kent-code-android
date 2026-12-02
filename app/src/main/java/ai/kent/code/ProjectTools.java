@@ -355,6 +355,8 @@ final class ProjectTools {
         if (repository.isEmpty() == zip.isEmpty()) {
             throw new IOException("Укажите один источник: repository или zip_path, либо выберите ZIP в менеджере проектов.");
         }
+        MissionStore.Mission mission = missions.active();
+        GitHubScope grant = GitHubScope.authorizeImport(events.settings(), mission, args);
         ProjectService.ImportTarget destination = projects.prepareTarget(project);
         try (ProjectService.PreparedImport prepared = repository.isEmpty()
                 ? projects.prepareWorkspaceZip(zip, args.optString("sha256"))
@@ -365,6 +367,7 @@ final class ProjectTools {
             boolean replace = destination.exists && events.approve("Заменить проект · " + project,
                     redact(source + "\nТекущая папка будет перемещена в корзину проектов целиком.", apiKey));
             if (destination.exists && !replace || events.cancelled()) return stoppedOrDenied();
+            if (!repository.isEmpty()) GitHubScope.ensureCurrent(events.settings(), mission, grant);
             ProjectService.ImportResult result = projects.publish(prepared, destination, replace, events::cancelled);
             missions.selectProject(result.project);
             return new Outcome("Импортирован проект " + result.project + "\n" + source +

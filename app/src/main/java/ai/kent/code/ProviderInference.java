@@ -59,6 +59,7 @@ final class ProviderInference {
         ProviderWire wire = new ProviderWire(profile, model);
         JSONObject payload = wire.payload(messages, tools, stream, maxOutputTokens);
         ModelRouting.applyUpstream(profile, payload);
+        if (keys != null && keys.unsupportedStreamOptions(profile.id,model)) payload.remove("stream_options");
         byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
         if (body.length > MAX_BYTES) throw new IOException("Запрос превышает лимит контекста клиента.");
         // Profile URL is immutable and validated at load. Only constant paths or a validated model ID are appended.
@@ -96,17 +97,16 @@ final class ProviderInference {
             if (cancelled.getAsBoolean()) throw new InterruptedException();
             try (OutputStream out = conn.getOutputStream()) { out.write(body); }
             int code = conn.getResponseCode();
+            String requestId = diagnosticId(conn, key);
             if (code != 200) {
-                String category = "";
+                JSONObject error = null;
                 try (InputStream err = conn.getErrorStream()) {
                     if (err != null) {
                         JSONObject msg = ProviderJson.object(readAll(new Bounded(err, 65536, cancelled, deadline)));
-                        JSONObject e = msg.optJSONObject("error");
-                        if (e != null) category = e.optString("code", e.optString("type", ""));
+                        error = msg.optJSONObject("error");
                     }
                 } catch (org.json.JSONException | IOException ignored) { /* HTTP status remains authoritative. */ }
-                throw new HttpError(code, category, ApiRetryPolicy.retryAfterMillis(conn.getHeaderField("Retry-After"),
-                        System.currentTimeMillis()));
+                throw httpError(code,error,requestId,conn);
             }
             String type = conn.getContentType();
             String mime = type == null ? "" : type.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
@@ -121,7 +121,7 @@ final class ProviderInference {
                     if (!mime.isEmpty() && !mime.equals("application/json") && !mime.endsWith("+json"))
                         throw new IOException("Сервер вернул неподдерживаемый тип данных.");
                     response = ProviderJson.object(readAll(in));
-                    if (response.has("error")) throw new HttpError(200, "", 0);
+                    if (response.has("error")) throw httpError(200,response.optJSONObject("error"),requestId,conn);
                 }
             }
             if (cancelled.getAsBoolean()) throw new InterruptedException();
@@ -133,7 +133,14 @@ final class ProviderInference {
                     throw new IOException("Вызов инструмента содержит закрытые данные и остановлен до выполнения.");
             }
             // Probes record a streaming capability only when this MIME and a terminal frame were actually received.
+            ProviderCircuit.SHARED.observed(profile,model,code,false);
             return complete.put("_kentStreamed", sse || ndjson);
+        } catch (HttpError error) {
+            ProviderCircuit.SHARED.observed(profile,model,error.status,error.retryable);
+            if (keys != null && payload.has(error.parameter) && (error.status == 400 || error.status == 422)
+                    && "unsupported_parameter".equals(error.providerCode))
+                keys.noteUnsupportedParameter(profile.id,model,error.parameter);
+            throw error;
         } catch (IOException e) {
             if (expired.get()) throw new SocketTimeoutException();
             throw e;
@@ -173,15 +180,90 @@ final class ProviderInference {
         }
     }
 
+    /** Correlation IDs of unknown shapes are represented by a digest, never an arbitrary header value. */
+    private static String diagnosticId(HttpURLConnection conn,String key) {
+        for (String name : new String[]{"x-request-id","request-id","x-goog-request-id","x-openai-request-id"}) {
+            String id = safeRequestId(conn.getHeaderField(name),key);
+            if (!id.isEmpty()) return id;
+        }
+        return "";
+    }
+
+    static String safeRequestId(String raw,String key) {
+        if (raw == null || raw.isEmpty() || raw.length() > 160 || !raw.matches("[A-Za-z0-9._:-]+")
+                || !raw.equals(SensitiveData.redact(raw,key))) return "";
+        if (raw.matches("req_[0-9a-fA-F]{16,64}|req_01[A-Za-z0-9]{20,30}|"
+                + "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) return raw;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.US_ASCII));
+            StringBuilder result = new StringBuilder("sha256-");
+            for (int i=0;i<8;i++) result.append(String.format(Locale.ROOT,"%02x",digest[i] & 255));
+            return result.toString();
+        } catch (java.security.NoSuchAlgorithmException unavailable) {return "";}
+    }
+
+    private static HttpError httpError(int status, JSONObject e, String requestId, HttpURLConnection conn) {
+        String code = "", param = "";
+        if (e != null) {
+            // Different dialects wrap code in code/type/status. A numeric HTTP code is less specific.
+            for (String field : new String[]{"code","type","status"}) {
+                Object value = e.opt(field);
+                if (value instanceof String && !((String)value).isEmpty()) {code = ((String)value).toLowerCase(Locale.ROOT);break;}
+            }
+            param = e.optString("param","");
+            String hint = e.optString("message","").toLowerCase(Locale.ROOT);
+            if (status == 404 && ("model".equals(param) || hint.startsWith("model: ") || hint.startsWith("models/")))
+                code = "model_not_found";
+        }
+        return new HttpError(status,code,param,requestId,ApiRetryPolicy.retryAfterMillis(conn.getHeaderField("Retry-After"),
+                System.currentTimeMillis()));
+    }
+
     static final class HttpError extends IOException {
         final int status;
         final boolean retryable;
         final long retryAfterMillis;
-        HttpError(int status, String code, long retryAfterMillis) {
-            super(ApiRetryPolicy.description(status, code));
+        final String providerCode, parameter, requestId;
+        HttpError(int status,String rawCode,String rawParameter,String requestId,long retryAfterMillis) {
+            super(describe(status,rawCode,rawParameter,requestId));
             this.status = status;
-            this.retryable = ApiRetryPolicy.shouldRetry(status, code);
+            this.providerCode = safeCode(rawCode);
+            this.parameter = safeParameter(rawParameter);
+            this.requestId = requestId;
+            this.retryable = ApiRetryPolicy.shouldRetry(status,rawCode);
             this.retryAfterMillis = retryAfterMillis;
+        }
+
+        private static String safeCode(String s) {
+            if (s == null) return "";
+            switch (s) {
+                case "invalid_api_key": case "authentication_error": case "permission_denied": case "permission_error":
+                case "model_not_found": case "model_not_available": case "not_found_error":
+                case "context_length_exceeded": case "context_window_exceeded": case "request_too_large":
+                case "unsupported_parameter": case "unsupported_value": case "invalid_request_error":
+                case "insufficient_quota": case "insufficient_credits": case "payment_required":
+                case "overloaded_error": case "server_error": case "rate_limit_error":
+                case "rate_limit_exceeded": case "resource_exhausted": return s;
+                default: return "";
+            }
+        }
+
+        private static String safeParameter(String s) {
+            if (s == null) return "";
+            switch (s) {
+                case "model": case "tools": case "tool_choice": case "stream": case "stream_options":
+                case "temperature": case "top_p": case "max_tokens": case "max_output_tokens":
+                case "max_completion_tokens": case "response_format": case "reasoning_effort": return s;
+                default: return "";
+            }
+        }
+
+        private static String describe(int status,String code,String param,String requestId) {
+            String description = ApiRetryPolicy.description(status,code);
+            if (!safeCode(code).isEmpty()) description += " Код: " + safeCode(code) + ".";
+            if (!safeParameter(param).isEmpty()) description += " Параметр: " + safeParameter(param) + ".";
+            if (!requestId.isEmpty()) description += " ID запроса: " + requestId + ".";
+            return description;
         }
     }
 }

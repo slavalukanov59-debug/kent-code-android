@@ -27,6 +27,9 @@ public final class LiveReadProbe extends Instrumentation {
             ConnectionProfile profile = ConnectionProfile.create("QA loopback", "custom", "chat", url);
             data.keys.configure(profile, model, "", 8, 15, 512, "", true);
             data.keys.setReadTimeoutSeconds(profile.id, 420);
+            ModelCatalog.Result catalog = new ModelCatalog(data.keys).fetch(profile, "", () -> false);
+            if (catalog.find(model) == null) throw new AssertionError("Model missing from live catalog");
+            catalog.save(data.keys, profile.id);
             String evidence = new ModelProbe(data.keys).test(profile, model, () -> false);
             report.putString("model_probe", evidence);
             if (!data.keys.toolsVerified(profile.id, model)) throw new AssertionError(evidence);

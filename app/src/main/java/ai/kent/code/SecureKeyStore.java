@@ -18,10 +18,12 @@ import javax.crypto.spec.GCMParameterSpec;
 public final class SecureKeyStore {
     private static final String ALIAS = "kent_ai_flex_api_v1";
     final SharedPreferences prefs, ledger;
+    private Context appContext;
 
     public SecureKeyStore(Context context) {
         this(context.getSharedPreferences("kent_settings", Context.MODE_PRIVATE),
                 context.getSharedPreferences("kent_request_ledger", Context.MODE_PRIVATE));
+        appContext = context.getApplicationContext();
     }
 
     SecureKeyStore(SharedPreferences prefs) {
@@ -277,6 +279,15 @@ public final class SecureKeyStore {
         checked(prefs.edit().putLong(evidenceKey(id, model, capability), System.currentTimeMillis()));
     }
 
+    boolean unsupportedStreamOptions(String id,String model) {
+        return prefs.getBoolean(evidenceKey(id,model,"no_stream_options"),false);
+    }
+
+    void noteUnsupportedParameter(String id,String model,String parameter) {
+        if ("stream_options".equals(parameter)) checked(prefs.edit().putBoolean(evidenceKey(id,model,"no_stream_options"),true));
+        else if ("tools".equals(parameter) || "stream".equals(parameter)) checked(prefs.edit().remove(evidenceKey(id,model,parameter)));
+    }
+
     boolean disabledForModel(String id, String model, String capability) {
         return prefs.getBoolean("modelDisabled." + id + "." + capability + "." + model, false);
     }
@@ -293,6 +304,11 @@ public final class SecureKeyStore {
     }
     boolean streamEnabled(String id, String model) { return verified(id, model, "stream"); }
     boolean toolsVerified(String id, String model) { return verified(id, model, "tools"); }
+
+    String githubProjectIdentity(String project) {
+        if (project.isEmpty()) return "no_selected_project";
+        return appContext == null ? project : ProjectPermissions.directoryIdentity(appContext, project);
+    }
 
     public boolean hasGitHubToken() { return prefs.contains("github_token"); }
 

@@ -29,7 +29,9 @@ final class GitHubScope {
         if (encoded.isEmpty()) return null;
         try {
             JSONObject data = new JSONObject(encoded);
-            if (!keys.prefs.getString("github.scopeEpoch", "original").equals(data.optString("epoch", "original")))
+            String identity = keys.githubProjectIdentity(project);
+            if (identity.isEmpty() || !identity.equals(data.optString("projectIdentity"))
+                    || !keys.prefs.getString("github.scopeEpoch", "original").equals(data.optString("epoch", "original")))
                 return new GitHubScope("", "", "", "revoked");
             return new GitHubScope(data.getString("repo"), data.getString("ref"), data.getString("sha"),
                     data.getString("id"), data.optString("prior"));
@@ -46,16 +48,20 @@ final class GitHubScope {
         return scope;
     }
 
-    static void authorizeImport(SecureKeyStore keys, MissionStore.Mission mission, JSONObject args) throws Exception {
-        if (args.optString("repository").isEmpty()) return;
+    static GitHubScope authorizeImport(SecureKeyStore keys, MissionStore.Mission mission, JSONObject args) throws Exception {
+        if (args.optString("repository").isEmpty()) return null;
         GitHubScope scope = forMission(keys, mission);
-        if (scope == null) return;
+        if (scope == null) return null;
         scope.checkRepo(args.getString("repository"));
         if (!scope.ref.isEmpty()) args.put("ref", scope.allowedRef(args.optString("ref")));
+        return scope;
     }
 
     void save(SecureKeyStore keys, String project) throws Exception {
+        String identity = keys.githubProjectIdentity(project);
+        if (!repository.isEmpty() && identity.isEmpty()) throw new IOException("Откройте существующую рабочую копию проекта.");
         JSONObject data = new JSONObject().put("repo", repository).put("ref", ref).put("sha", sha).put("id", id)
+                .put("projectIdentity", identity)
                 .put("prior", prior).put("epoch", keys.prefs.getString("github.scopeEpoch", "original"));
         synchronized (GitHubScope.class) {
             if (!keys.prefs.edit().putString(key(project), data.toString()).commit())

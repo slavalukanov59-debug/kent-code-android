@@ -58,7 +58,7 @@ public final class ChatJournal {
     public synchronized Record append(String missionId, String title, String text) throws IOException {
         String full = text == null ? "" : text;
         full = limit(SensitiveData.redact(full), MAX_RECORD_CHARS, "\n[Запись сокращена до предела журнала]");
-        String author = limit(title == null ? "КЕНТ" : title, 256, "…");
+        String author = limit(SensitiveData.redact(title == null ? "КЕНТ" : title), 256, "…");
         Record record = new Record(UUID.randomUUID().toString(), missionId, System.currentTimeMillis(), author, full);
         JSONObject row = new JSONObject();
         try {
@@ -185,13 +185,16 @@ public final class ChatJournal {
         }
     }
 
-    public synchronized void export(OutputStream output) throws IOException {
-        copyRecords(previous, output);
-        copyRecords(current, output);
+    public synchronized void export(OutputStream output) throws IOException { export(output, new String[0]); }
+
+    synchronized void export(OutputStream output, String... known) throws IOException {
+        ExportRedaction clean = new ExportRedaction(known);
+        copyRecords(previous, output, clean);
+        copyRecords(current, output, clean);
         output.flush();
     }
 
-    private static void copyRecords(File file, OutputStream output) throws IOException {
+    private static void copyRecords(File file, OutputStream output, ExportRedaction clean) throws IOException {
         if (!file.isFile()) return;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
@@ -199,9 +202,13 @@ public final class ChatJournal {
             while ((line = reader.readLine()) != null) {
                 try {
                     JSONObject data = new JSONObject(line);
-                    data.put("text", SensitiveData.redact(data.optString("text")));
-                    data.put("title", SensitiveData.redact(data.optString("title")));
-                    output.write((data + "\n").getBytes(StandardCharsets.UTF_8));
+                    JSONObject record = new JSONObject();
+                    for (String field : new String[]{"id", "missionId", "title", "text"}) {
+                        Object value = data.opt(field);
+                        if (value instanceof String) record.put(field, clean.text((String) value));
+                    }
+                    if (data.opt("time") instanceof Number) record.put("time", data.getLong("time"));
+                    output.write((record + "\n").getBytes(StandardCharsets.UTF_8));
                 } catch (JSONException ignored) {
                     // Keep the exported JSONL readable after an interrupted write.
                 }

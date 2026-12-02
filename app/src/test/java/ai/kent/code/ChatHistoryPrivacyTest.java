@@ -29,6 +29,21 @@ public class ChatHistoryPrivacyTest {
         assertEquals(0, journal.page("one", "expired-cursor", 10).size());
     }
 
+    @Test public void exportsOnlyPublicRecordFieldsAndRedactsAllSavedAccounts() throws Exception {
+        String key = "arbitrary opaque credential";
+        org.json.JSONObject row = new org.json.JSONObject().put("missionId", "one").put("time", 1)
+                .put("text", "payload " + key + "-longer").put("title", key)
+                .put("signature", "provider-private-field").put("native_state", new org.json.JSONObject().put("secret", "unknown"));
+        Files.write(root.getRoot().toPath().resolve("kent_chat.jsonl"), (row + "\n").getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        new ChatJournal(root.getRoot()).export(output, key, key + "-longer");
+        org.json.JSONObject safe = new org.json.JSONObject(output.toString("UTF-8"));
+        assertEquals(4, safe.length());
+        assertEquals("payload [секрет скрыт]", safe.getString("text"));
+        assertFalse(safe.has("native_state"));
+        assertFalse(safe.has("signature"));
+    }
+
     @Test public void secretFieldsAreRemovedBeforeAppendAndFromLegacyExports() throws Exception {
         Files.write(root.getRoot().toPath().resolve("kent_chat.jsonl"),
                 "{\"title\":\"HTTP\",\"text\":\"?key=private-value&model=x\"}\n".getBytes(StandardCharsets.UTF_8));

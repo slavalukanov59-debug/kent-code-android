@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.kent.runtimeqa">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+  <application android:hasCode="true" android:label="KENT runtime QA"/>
+  <instrumentation android:name="dev.kent.runtimeqa.RuntimeProbe" android:targetPackage="ai.kent.code.red"/>
+</manifest>

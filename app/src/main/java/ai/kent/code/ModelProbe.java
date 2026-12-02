@@ -29,7 +29,10 @@ final class ModelProbe {
                 checked(p,model,epoch,"stream",cancel); streamStatus = "поток подтверждён";
             } else streamStatus = "поток не подтверждён";
         }
-        catch (Exception e) { if (cancel.getAsBoolean() || e instanceof BudgetController.Limit) throw e; streamStatus = "поток не подтверждён"; }
+        catch (ProviderInference.HttpError error) {
+            if (cancel.getAsBoolean() || !(error.status == 400 || error.status == 415 || error.status == 422)) throw error;
+            streamStatus = "поток не подтверждён";
+        }
         JSONArray schema = new JSONArray().put(new JSONObject().put("type","function").put("function",
                 new JSONObject().put("name","echo").put("description","Return a one-time verification code.")
                         .put("parameters",new JSONObject().put("type","object").put("properties",new JSONObject()))));
@@ -65,6 +68,7 @@ final class ModelProbe {
     private JSONObject ask(ConnectionProfile p,String model,String key,JSONArray messages,JSONArray tools,boolean stream,
                            BooleanSupplier cancel,String task,java.util.function.Consumer<String> delta) throws Exception {
         int max = Math.min(128,keys.maxOutput(p.id));
+        ProviderCircuit.SHARED.before(p,model);
         try (BudgetController.Reservation charge = BudgetController.reserve(keys,task,p.id,model,messages,tools,max)) {
             JSONObject answer = probe.exchange(p,model,key,messages,tools,stream,cancel,delta == null ? t -> {} : delta,max);
             charge.complete(answer); return answer;

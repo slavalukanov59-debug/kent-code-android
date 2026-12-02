@@ -96,7 +96,9 @@ final class TerminalOutputs {
                         throw new IOException("Неверный формат артефакта.");
                 }
             } else if ("text".equals(kind) && !lower.endsWith(".jar") && !lower.endsWith(".apk") && size <= 48 * 1024) {
-                StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(temporary.toPath())));
+                String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(temporary.toPath()))).toString();
+                if (SensitiveData.containsCredential(text, new SecureKeyStore(context).exportSecrets()))
+                    throw new IOException("Файл содержит закрытые учётные данные.");
             } else throw new IOException("Неподдерживаемый тип результата.");
 
             ContentResolver resolver = context.getContentResolver();

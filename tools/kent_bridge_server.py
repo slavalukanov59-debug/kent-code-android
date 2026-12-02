@@ -248,9 +248,18 @@ def capabilities(home, bash):
     prefix = str(Path(bash).parent)
     sdk = os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT")
     build_tools = Path(sdk) / "build-tools" if sdk else None
-    return dict(status="capabilities", helperVersion="0.10", protocolVersion=2,
+    setting = None
+    try:
+        with (home / ".termux" / "termux.properties").open("rt", encoding="utf-8") as properties:
+            for line in properties.read(65536).splitlines():
+                match = re.fullmatch(r"\s*allow-external-apps\s*=\s*(true|false)\s*", line, re.I)
+                if match:
+                    setting = match[1].lower() == "true"
+    except (OSError, UnicodeError):
+        pass
+    return dict(status="capabilities", helperVersion="0.10", protocolVersion=2, allowExternalApps=setting,
                 os=platform.system(), arch=platform.machine(), root="private temporary snapshot",
-                argv=True, stdin=False, timeoutSeconds=120, maxArchiveBytes=MAX_ARCHIVE,
+                argv=os.geteuid() != 0, stdin=False, timeoutSeconds=120, maxArchiveBytes=MAX_ARCHIVE,
                 freeBytes=shutil.disk_usage(home).free, network="Termux permissions; not isolated",
                 isolation="same Termux UID", executionId=True, cancel=True, receiptHours=24,
                 executables=[name for name in PROGRAMS if shutil.which(name, path=prefix)],
