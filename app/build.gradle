@@ -20,13 +20,12 @@ android {
         applicationId 'ai.kent.code'
         minSdk 26
         targetSdk 35
-        versionCode 18
-        versionName '0.9'
+        versionCode 19
+        versionName '0.10.0-preview'
     }
     sourceSets.main.assets.srcDir labAssets
     buildTypes {
-        // Experimental GitHub CI debug APKs use ephemeral signing certificates.
-        // Keep the original 0.1 app installed when testing RED PIXEL.
+        // Preserve the installed preview package and its private data.
         debug {
             applicationIdSuffix '.red'
         }

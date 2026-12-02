@@ -2,7 +2,7 @@ name: Android APK
 
 on:
   push:
-    branches: [main, feature/kent-0.8-autonomous-developer, feature/kent-0.9-headless-termux]
+    branches: [main, feature/kent-0.8-autonomous-developer, feature/kent-0.9-headless-termux, feature/kent-0.10-mobile-agent]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -16,24 +16,22 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
       apk_artifact_id: ${{ steps.apk_artifact.outputs.artifact-id }}
     steps:
       - name: Checkout
-        uses: &checkout_action actions/checkout@v7
-        with: &checkout_inputs
+        uses: actions/checkout@v7
+        with:
           persist-credentials: false
       - name: JDK 17
-        uses: &java_action actions/setup-java@v6
-        with: &java_inputs
+        uses: actions/setup-java@v6
+        with:
           distribution: temurin
-          java-version: '17'
-      - name: Gradle 8.13
-        uses: &gradle_action gradle/actions/setup-gradle@v6
-        with: &gradle_inputs
-          gradle-version: '8.13'
+          java-version: '17.0.21+100000002' # Adoptium SemVer for OpenJDK 17.0.21.1+2
+      - name: Validate wrapper and cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v6
       - name: Test file workspace
         run: |
           mkdir -p /tmp/kent-tests
@@ -56,7 +54,7 @@ jobs:
           java -cp /tmp/kent-tests ai.kent.code.ApiRetryPolicySmokeTest
       - name: Test local bridge
         run: python3 tests/test_kent_bridge.py
-      # ubuntu-latest has the Android SDK command-line tools preinstalled.
+      # ubuntu-24.04 has the Android SDK command-line tools preinstalled.
       # setup-android@v3 fails currently because it requests the removed 'tools' package.
       - name: Prepare Android SDK 35
         shell: bash
@@ -76,10 +74,10 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes) >/dev/null
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Run Android unit tests, lint and compile APK
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Prepare APK and checksum
         shell: bash
-        run: &prepare_apk |
+        run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
@@ -88,6 +86,7 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs KENT-CODE-debug.apk \
             > KENT-CODE-debug.apk.certificates.txt
+          echo "$GITHUB_SHA" > source-commit.txt
           APK_SHA256="$(cut -d ' ' -f 1 KENT-CODE-debug.apk.sha256)"
           APK_CERT_SHA256="$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' KENT-CODE-debug.apk.certificates.txt)"
           echo "::notice title=APK SHA-256::$APK_SHA256"
@@ -102,18 +101,26 @@ jobs:
       - name: Upload APK to this GitHub Actions run
         id: apk_artifact
         uses: actions/upload-artifact@v7
-        continue-on-error: >-
-          ${{ github.ref == 'refs/heads/main' ||
-              github.ref == 'refs/heads/feature/kent-0.7-zip-export' ||
-              github.head_ref == 'feature/kent-0.7-zip-export' }}
         with:
-          name: KENT-CODE-debug-${{ github.run_number }}
+          name: KENT-CODE-debug-${{ github.sha }}
           path: |
             KENT-CODE-debug.apk
             KENT-CODE-debug.apk.sha256
             KENT-CODE-debug.apk.certificates.txt
+            source-commit.txt
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: KENT-CODE-checks-${{ github.sha }}
+          path: |
+            app/build/reports/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
           retention-days: 14
 
   sign-tested-apk:
@@ -121,9 +128,10 @@ jobs:
       github.event_name == 'workflow_dispatch' && inputs.stable_signing &&
       (github.ref == 'refs/heads/main' ||
        github.ref == 'refs/heads/feature/kent-0.8-autonomous-developer' ||
-       github.ref == 'refs/heads/feature/kent-0.9-headless-termux')
+       github.ref == 'refs/heads/feature/kent-0.9-headless-termux' ||
+       github.ref == 'refs/heads/feature/kent-0.10-mobile-agent')
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Download tested APK
@@ -155,6 +163,7 @@ jobs:
             echo '::error::Configure the trusted signing certificate SHA-256.'
             exit 1
           fi
+          test "$(cat source-commit.txt)" = "$GITHUB_SHA"
           sha256sum --check KENT-CODE-debug.apk.sha256
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
@@ -177,69 +186,12 @@ jobs:
       - name: Upload certificate-verified APK
         uses: actions/upload-artifact@v7
         with:
-          name: KENT-CODE-stable-debug-${{ github.run_number }}
+          name: KENT-CODE-stable-debug-${{ github.sha }}
           path: |
             KENT-CODE-stable-debug.apk
             KENT-CODE-stable-debug.apk.sha256
             KENT-CODE-stable-debug.apk.certificates.txt
+            source-commit.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-
-  publish:
-    # Publish main builds and manually requested ZIP export previews.
-    if: >-
-      (github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.stable_signing) ||
-      (github.ref == 'refs/heads/feature/kent-0.7-zip-export' && github.event_name == 'workflow_dispatch')
-    needs: build
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Download tested APK
-        id: archive
-        if: needs.build.outputs.apk_artifact_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.build.outputs.apk_artifact_id }}
-      - name: Checkout for release fallback
-        if: steps.archive.outcome != 'success'
-        uses: *checkout_action
-        with: *checkout_inputs
-      - name: Set up JDK for release fallback
-        if: steps.archive.outcome != 'success'
-        uses: *java_action
-        with: *java_inputs
-      - name: Set up Gradle for release fallback
-        if: steps.archive.outcome != 'success'
-        uses: *gradle_action
-        with: *gradle_inputs
-      - name: Prepare SDK for release fallback
-        if: steps.archive.outcome != 'success'
-        shell: bash
-        run: *prepare_sdk
-      - name: Assemble APK for release fallback
-        if: steps.archive.outcome != 'success'
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
-      - name: Prepare fallback APK and checksum
-        if: steps.archive.outcome != 'success'
-        shell: bash
-        run: *prepare_apk
-      - name: Publish downloadable APK to GitHub Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha256sum --check KENT-CODE-debug.apk.sha256
-          TAG="kent-build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" \
-            "KENT-CODE-debug.apk" \
-            "KENT-CODE-debug.apk.sha256" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "KENT CODE Android · build #${GITHUB_RUN_NUMBER}" \
-            --notes "Experimental debug build. Install on your own device for testing. API key is entered on-device; no key is bundled into the APK." \
-            --prerelease
