@@ -36,6 +36,7 @@ jobs:
         run: |
           mkdir -p /tmp/kent-tests
           javac -d /tmp/kent-tests \
+            app/src/main/java/ai/kent/code/SensitiveData.java \
             app/src/main/java/ai/kent/code/SafeWorkspace.java \
             app/src/main/java/ai/kent/code/CommandResult.java \
             app/src/main/java/ai/kent/code/WorkspaceZipExporter.java \
