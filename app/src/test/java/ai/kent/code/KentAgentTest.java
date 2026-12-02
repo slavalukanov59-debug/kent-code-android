@@ -233,6 +233,33 @@ public class KentAgentTest {
         assertEquals("Содержимое обновлено",saved.result);
     }
 
+    @Test public void unscopedExplanationDoesNotReadOrReplayWorkspaceContext() throws Exception {
+        assertFalse(WorkPolicy.hasWorkspaceContext(WorkPolicy.EXPLAIN, "", ""));
+        assertTrue(WorkPolicy.hasWorkspaceContext(WorkPolicy.EXPLAIN, "chosen-project", ""));
+        assertTrue(WorkPolicy.hasWorkspaceContext(WorkPolicy.EXPLAIN, "", "chosen-lab"));
+        assertTrue(WorkPolicy.hasWorkspaceContext(WorkPolicy.LEGACY, "", ""));
+
+        MissionStore store = newStore();
+        MissionStore.Mission task = store.begin("Объясни JSON", "ai_flex", "m");
+        store.bindMode(WorkPolicy.EXPLAIN);
+        store.checkpointProtocol(List.of(new JSONArray().put(new JSONObject().put("role", "user").put("content", "OLD_PRIVATE_READ"))));
+        TestEvents textOnly = new TestEvents(false) {
+            @Override public boolean hasWorkspaceContext() { return false; }
+            @Override public boolean allowTools() { return false; }
+            @Override public String projectNotes() { throw new AssertionError("unscoped notes"); }
+        };
+        // No filesystem handle is available, even if a future regression accidentally tries to list the tree.
+        new KentAgent(null, tokenMeter(), store, textOnly, (m, k, ctx) -> {
+            assertFalse(ctx.toString().contains("PRIVATE"));
+            assertTrue(ctx.toString().contains(task.goal));
+            return response("stop", new JSONObject().put("content", "JSON — формат данных."));
+        }).task(task, "PRIVATE_OLD_RESUME_SUMMARY", false, KEY);
+        MissionStore.Mission saved = store.find(task.id);
+        assertEquals(MissionStore.ANSWERED, saved.status);
+        assertTrue(saved.structure.isEmpty());
+        assertEquals(0, saved.tools);
+    }
+
     private static JSONObject tool(String id, String name, JSONObject arguments) throws Exception {
         return new JSONObject().put("id", id).put("type", "function").put("function",
                 new JSONObject().put("name", name).put("arguments", arguments.toString()));

@@ -10,6 +10,10 @@ final class WorkPolicy {
             "project_list", "project_tree", "project_read", "project_search", "project_inspect", "project_metadata", "project_diff"));
     private WorkPolicy() {}
 
+    static boolean hasWorkspaceContext(String mode, String projectId, String workspaceId) {
+        return !EXPLAIN.equals(mode) || !projectId.isEmpty() || !workspaceId.isEmpty();
+    }
+
     static boolean allows(String mode, String name, JSONObject args) {
         if (LEGACY.equals(mode) || EXTENDED.equals(mode)) return true;
         if (READ.contains(name)) return true;

@@ -95,10 +95,12 @@ final class AgentRuntime {
         session.started = true;
         new Thread(() -> {
             try {
-                SafeWorkspace selected = session.mission.workspaceId.isEmpty() ? data.workspace
-                        : LabWorkspace.open(context, session.mission.workspaceId);
-                if (WorkPolicy.EXPLAIN.equals(session.mode) && !session.mission.projectId.isEmpty() && session.mission.workspaceId.isEmpty())
-                    selected = data.projects.projectWorkspace(session.mission.projectId);
+                SafeWorkspace selected = null;
+                if (session.hasWorkspaceContext()) {
+                    if (!session.mission.workspaceId.isEmpty()) selected = LabWorkspace.open(context, session.mission.workspaceId);
+                    else if (WorkPolicy.EXPLAIN.equals(session.mode)) selected = data.projects.projectWorkspace(session.mission.projectId);
+                    else selected = data.workspace;
+                }
                 KentAgent.Events events = session;
                 ToolDispatcher tools = session.mission.developerMode ? new ToolDispatcher(data.projects,
                         data.terminal, data.missions, events, session.mission.id,
@@ -199,7 +201,15 @@ final class AgentRuntime {
         @Override public boolean cancelled() { return stopped || active != this; }
         @Override public String stopStatus() { return stopStatus; }
         @Override public SecureKeyStore settings() { return data.keys; }
-        @Override public boolean allowTools() { return data.keys.toolsVerified(mission.provider, mission.model); }
+        @Override public boolean hasWorkspaceContext() {
+            return WorkPolicy.hasWorkspaceContext(mode, mission.projectId, mission.workspaceId)
+                    && WorkPolicy.hasWorkspaceContext(permissions.mode(data.keys, mission.developerMode),
+                            mission.projectId, mission.workspaceId);
+        }
+
+        @Override public boolean allowTools() {
+            return hasWorkspaceContext() && data.keys.toolsVerified(mission.provider, mission.model);
+        }
         @Override public synchronized boolean permits(String name, org.json.JSONObject args) {
             if (args != null) {
                 currentTool = name;
