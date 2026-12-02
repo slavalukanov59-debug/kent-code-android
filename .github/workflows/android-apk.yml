@@ -74,7 +74,7 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < <(yes) >/dev/null
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Run Android unit tests, lint and compile APK
-        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assemblePreview
       - name: Prepare APK and checksum
         shell: bash
         run: |
@@ -86,6 +86,10 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs KENT-CODE-debug.apk \
             > KENT-CODE-debug.apk.certificates.txt
+          cp app/build/outputs/apk/preview/app-preview.apk KENT-CODE-side-by-side.apk
+          sha256sum KENT-CODE-side-by-side.apk > KENT-CODE-side-by-side.apk.sha256
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs KENT-CODE-side-by-side.apk \
+            > KENT-CODE-side-by-side.apk.certificates.txt
           echo "$GITHUB_SHA" > source-commit.txt
           APK_SHA256="$(cut -d ' ' -f 1 KENT-CODE-debug.apk.sha256)"
           APK_CERT_SHA256="$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' KENT-CODE-debug.apk.certificates.txt)"
@@ -107,6 +111,9 @@ jobs:
             KENT-CODE-debug.apk
             KENT-CODE-debug.apk.sha256
             KENT-CODE-debug.apk.certificates.txt
+            KENT-CODE-side-by-side.apk
+            KENT-CODE-side-by-side.apk.sha256
+            KENT-CODE-side-by-side.apk.certificates.txt
             source-commit.txt
           if-no-files-found: error
           compression-level: 0

@@ -29,6 +29,13 @@ android {
         debug {
             applicationIdSuffix '.red'
         }
+        // Separate install for users whose installed preview has a different signer.
+        preview {
+            initWith debug
+            applicationIdSuffix '.preview'
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
         }
